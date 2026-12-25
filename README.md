@@ -6,15 +6,15 @@ This package runs the streaming Sortformer speaker diarizer [`nvidia/Nemotron-3-
 * **TensorRT**: the encoder runs as a TensorRT engine, built on first use and cached.
 * **CUDA graphs**: each steady streaming step is one graph replay.
 
-On public benchmarks, the default (fp32) gives NeMo's turns on 479 of 504 recordings at 3.2× NeMo's speed on the
-same GPU. fp16 is 10× (see Precision below).
+On public benchmarks, fp32 with the original cache (`nemo_compat=True`) gave NeMo's turns on 479 of 504
+recordings at 3.2× NeMo's speed on the same GPU. fp16 ran at 10× (see Precision below).
 
 ```bash
 pip install git+https://github.com/Wataru-Nakata/nemotron-diar-trt     # torch >= 2.10, TensorRT >= 10.16
 ```
 
 ```python
-from nemotron_diar_trt import Diarizer
+from nemotron_diar_trt import Diarizer, StreamingConfig
 
 d = Diarizer.from_pretrained("nvidia/Nemotron-3-Diarization")   # or a .nemo file / its directory
 r = d.diarize("meeting.wav")       # 16 kHz audio file, or a float32 numpy array / tensor of 16 kHz samples
@@ -24,7 +24,8 @@ r.lines                            # NeMo's diarize() strings: "start end speake
 
 Diarizer.from_pretrained(..., dtype="float16")      # ~3x faster again; turns differ from NeMo's in a few % of frames
 Diarizer.from_pretrained(..., backend="torch")      # no TensorRT: fp32 PyTorch (+ CUDA graphs)
-Diarizer.from_pretrained(..., nemo_compat=True)     # turn strings exactly as NeMo prints them (see below)
+Diarizer.from_pretrained(..., streaming=StreamingConfig(refresh_cache=False))  # original cache
+Diarizer.from_pretrained(..., nemo_compat=True)     # original cache and NeMo's timestamp handling
 ```
 
 ```bash
@@ -34,11 +35,22 @@ nemotron-diar-trt diarize a.wav b.wav             # or: python -m nemotron_diar_
 **Streaming settings**: the defaults are chunk 340, right context 40, FIFO 40, speaker cache 264 and update
 period 300 (encoder frames of 80 ms), with threshold 0.5. Pass a `StreamingConfig` to change them.
 
+**Speaker continuity.** By default, once the compressed cache represents all eight channels, clear
+single-speaker frames leaving the FIFO get an additional half bit of weight in the selection score.
+For each such channel, its best older examples (up to 16 by default) also receive a bonus so that a
+long turn is less likely to erase past evidence. Neither adjustment changes past output, chunk size,
+lookahead, cache size or the engine. A channel can still change speakers.
+
+Use `StreamingConfig(refresh_cache=False)` or `--no-refresh-cache` for the original NeMo selection
+rule with exact frame times. `nemo_compat=True` and `--nemo-compat` select that rule and NeMo's time
+formatting together. See the long-recording caveat below.
+
 **Inputs over 600 s**: features are computed in 600 s pieces with enough context that the result equals the
 whole-signal features. NeMo computes them in one call; for 12 h of audio, its complex STFT alone is ~9 GB.
 
 ## Speed and agreement with NeMo
 
+The comparisons below use the original scoring rule (`refresh_cache=False`).
 All measurements were made on one H200, with NeMo and this package in the same job. NeMo is
 `SortformerEncLabelModel.diarize()` from [NeMo Speech](https://github.com/NVIDIA-NeMo/Speech) `cf724ac3` (fp32),
 with the same streaming settings and the same 600 s feature pieces.
@@ -116,12 +128,13 @@ subpixel conv runs in TF32 (cuDNN's default) and a full-fp32 conv in the engine 
 
 NeMo's `diarize()` text output (`speaker_utils.generate_diarization_output_lines` → `merge_float_intervals` →
 `fl2int`) converts seconds × 10⁵ to int32 through a float32 tensor. That has two effects:
-* Every turn ending after 2³¹ / 10⁵ s = 21,474.84 s is silently dropped, because the value overflows and the turn
-  fails `stt < end`. Reported upstream as [NVIDIA-NeMo/Speech#16448](https://github.com/NVIDIA-NeMo/Speech/issues/16448).
+* Times past 2³¹ / 10⁵ s = 21,474.84 s overflow and later turns fail `stt < end`.
+  A turn straddling this limit is either lost or truncated, depending on the CPU's float-to-int
+  conversion. Reported upstream as [NVIDIA-NeMo/Speech#16448](https://github.com/NVIDIA-NeMo/Speech/issues/16448).
 * Earlier times drift by up to ~1 ms. Past 2²⁴ / 10⁵ ≈ 168 s they are float32-quantized, e.g. 16384.03 →
   `16384.029`.
 
-The probabilities are fine. On the 16 AMI test meetings concatenated into one 9.06 h recording, NeMo returns
+This issue affects only time conversion. On the 16 AMI test meetings concatenated into one 9.06 h recording, NeMo returns
 11,432 turns, the last ending at 21,474.4 s. NeMo's own probabilities converted here give 22,098 turns, up to the
 end of the recording at 32,617.5 s; 10,666 of them end after 5 h 58 m. By default this package computes exact
 times (frame index × 10 ms) and keeps every turn. `nemo_compat=True` reproduces NeMo's
@@ -129,14 +142,16 @@ strings exactly, drop included, which is what the agreement numbers above use.
 
 ## How it works
 
-The streaming loop is NeMo's synchronous `forward_streaming`, step for step (see [docs/streaming.md](docs/streaming.md)):
+The streaming loop follows NeMo's synchronous `forward_streaming` (see [docs/streaming.md](docs/streaming.md)):
 1. The step's 27.2 s chunk (+3.2 s right context) is stacked and projected.
 2. It is appended to `[speaker cache (264) | FIFO (40)]`.
 3. The 684-frame sequence is re-encoded by the 31-layer Transformer (RoPE).
 4. The 8× subpixel head gives 10 ms probabilities.
 5. Popped FIFO frames go to the cache, which is compressed back to 264 frames.
 
-**What differs from NeMo's loop**:
+The main differences from NeMo's loop are listed below.
+* **Cache refresh** favors both new, clear speech and the strongest past examples of the active
+  channels once all channels are represented. Disabling refresh restores the original ranking.
 * **Fixed shapes**: all steps but the first have the same shapes. The first and steady steps are captured as
   CUDA graphs. A recording's last one or two steps run eagerly, padded to the same shape with a key mask, so
   TensorRT never re-plans.

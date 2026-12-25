@@ -2,7 +2,7 @@
 
 Runs in a NeMo environment (tools/nemo_ref/pyproject.toml; scripts/gpu_job.pbs REF_CMD / $REF_PY) with this
 repo's src on PYTHONPATH. The reference is NeMo's `SortformerEncLabelModel.diarize()` with the same streaming
-settings as this package (`StreamingConfig()`). Inputs longer than 600 s get their features in 600 s pieces
+settings as this package (`StreamingConfig(refresh_cache=False)`). Inputs longer than 600 s get their features in 600 s pieces
 with context, which gives the whole-signal features (checked by --whole) without NeMo's single STFT over the
 whole recording.
 
@@ -86,7 +86,7 @@ class NemoDiarizer:
 
         from nemotron_diar_trt.checkpoint import resolve_nemo
 
-        sc = sc or StreamingConfig()
+        sc = sc or StreamingConfig(refresh_cache=False)
         self.settings = {k: getattr(sc, k) for k in ("chunk_len", "chunk_left_context", "chunk_right_context",
                                                        "fifo_len", "spkcache_len", "spkcache_update_period")}
         self.model = SortformerEncLabelModel.restore_from(str(resolve_nemo(model_path)), map_location=device).eval()

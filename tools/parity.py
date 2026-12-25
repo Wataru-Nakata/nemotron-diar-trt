@@ -62,8 +62,9 @@ def main():
     selections = []
     select = streaming.select_spkcache
 
-    def record(preds, spkcache_len, cfg):
-        idx, disabled = select(preds, spkcache_len, cfg)
+    def record(preds, spkcache_len, cfg, *, refresh=False):
+        assert not refresh, "NeMo comparisons must use the original speaker cache"
+        idx, disabled = select(preds, spkcache_len, cfg, refresh=refresh)
         selections.append((idx[0].to(torch.int16).cpu().numpy(), disabled[0].cpu().numpy()))
         return idx, disabled
 

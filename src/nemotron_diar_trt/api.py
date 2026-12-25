@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import torch
@@ -45,6 +45,8 @@ class Diarizer:
                  nemo_compat: bool = False, graphs: bool = True, pad_to: int | None = None):
         self.model = model
         self.streaming = streaming or StreamingConfig()
+        if nemo_compat:
+            self.streaming = replace(self.streaming, refresh_cache=False)
         self.encode = encode  # None: torch
         self.nemo_compat = nemo_compat
         self.feature_chunk = FEATURE_CHUNK_SAMPLES
@@ -62,13 +64,14 @@ class Diarizer:
                         graphs: bool = True, rebuild: bool = False, engine_head: bool | None = None,
                         pad: bool | None = None) -> Diarizer:
         """backend "trt" (default: TensorRT encoder in `dtype`, engine built on first use and cached under
-        cache_dir()) or "torch" (fp32; attention "sdpa" or NeMo's "flex"). dtype "float32" (default) gives
-        NeMo's turns (3x NeMo's speed); "float16" is ~3x faster again, with turns that differ from NeMo's in a
-        few percent of frames (DER on par; README "Precision"). engine_head: the head inside the
-        engine (default for float16 / bfloat16) or in torch fp32 (default for float32: the head's conv then runs
-        in TF32 as in NeMo, and the output matches NeMo's). graphs=False runs the eager reference loop (every
-        step as NeMo runs it). pad: pad every step to the longest sequence so the encoder sees one shape
-        (default: on for TensorRT, off for torch, whose steps then match NeMo's shapes exactly)."""
+        cache_dir()) or "torch" (fp32 with attention "sdpa" or NeMo's "flex"). The TensorRT encoder
+        defaults to float32. Lower precision can change the selected frames and subsequent turns.
+        engine_head selects the head inside the engine (default for float16 / bfloat16) or in torch fp32
+        (default for float32, using TF32 for the head's convolution as in NeMo).
+        graphs=False runs the eager loop. pad=True pads every step so the encoder sees one shape
+        (default: on for TensorRT, off for torch, whose steps then match NeMo's shapes exactly).
+        StreamingConfig(refresh_cache=False) selects the original speaker cache. nemo_compat=True also
+        selects that cache in addition to matching NeMo's turn formatting."""
         path = resolve_nemo(path_or_repo, revision)
         model = load_model(path, device=device)
         model.encoder.attention = attention
