@@ -106,6 +106,7 @@ class StreamingConfig:
     spkcache_len: int = 264
     spkcache_update_period: int = 300
     threshold: float = 0.5  # onset = offset for the turns
+    refresh_cache: bool = True  # retain some fresh, unambiguous speech when every slot is occupied
 
     def __post_init__(self):
         if min(self.chunk_len, self.spkcache_len, self.spkcache_update_period) < 1:

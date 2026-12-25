@@ -1,9 +1,10 @@
 """Streaming Sortformer inference: chunk loop, FIFO / speaker-cache update and cache compression.
 
-This is the reference path: it follows NeMo's synchronous `forward_streaming` (sortformer_diar_models.py) and
+With refresh_cache=False this follows NeMo's synchronous `forward_streaming` (sortformer_diar_models.py) and
 `SortformerModules.streaming_update` / `_compress_spkcache` (sortformer_modules.py) step for step, with the
 same tensor shapes, so fp32 results match NeMo's. The compression avoids NeMo's boolean-mask assignment and
 CPU index tensors (same values via torch.where / gather / scatter) so that it can also run inside a CUDA graph.
+By default, recent clean frames get extra priority after all channels are in use.
 See docs/streaming.md for the per-step walk-through.
 """
 
@@ -71,7 +72,29 @@ def _boost_topk_scores(scores: torch.Tensor, n_boost_per_spk: int, scale_factor:
     return scores.scatter(1, idx, boosted)
 
 
-def select_spkcache(preds: torch.Tensor, spkcache_len: int, cfg: ModelConfig) -> tuple[torch.Tensor, torch.Tensor]:
+def _refresh_scores(scores: torch.Tensor, preds: torch.Tensor, length: int, history: int) -> None:
+    """Give recent clean frames a chance against a full history of near-certain predictions.
+
+    Cache entries keep their original confidence across compressions. Once every channel has been
+    used, old high scores can keep all examples of the current voice out for many minutes.
+    Change only the ranking, preserving the stored predictions, speaker order and total cache size.
+    """
+    past, recent = scores[:, :length], scores[:, length:]
+    full = (preds[:, :length].amax(1) > 0.5).all(-1)[:, None, None]
+    # Before the normal recency bonus, a positive log score requires clear single-speaker
+    # evidence. Add half a bit in log space. Weak or overlapping frames get no extra weight.
+    refresh = full & (recent > 0)
+    # When new speech competes for this channel, also favor its best old examples.
+    # Otherwise a single long turn can evict evidence needed when a speaker returns.
+    if history:
+        best, idx = past.topk(history, dim=1, sorted=False)
+        keep = refresh.any(dim=1, keepdim=True) & (best > 0)
+        past.scatter_(1, idx, torch.where(keep, best + math.log(2.0), best))
+    recent.copy_(torch.where(refresh, recent + math.log(2.0) / 2, recent))
+
+
+def select_spkcache(preds: torch.Tensor, spkcache_len: int, cfg: ModelConfig, *,
+                    refresh: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
     """Frame indices [B, spkcache_len] to keep (speaker-major, time order within a speaker) and which of them
     are silence slots, from predictions [B, n, n_spk] (n > spkcache_len)."""
     batch, n_frames, n_spk = preds.shape
@@ -81,6 +104,8 @@ def select_spkcache(preds: torch.Tensor, spkcache_len: int, cfg: ModelConfig) ->
     min_pos = math.floor(per_spk * cfg.min_pos_scores_rate)
 
     scores = _disable_low_scores(preds, _log_pred_scores(preds, cfg), min_pos)
+    if refresh:
+        _refresh_scores(scores, preds, spkcache_len, history=per_spk // 2)
     if cfg.scores_boost_latest > 0:  # newly added frames (position-based, as in NeMo)
         scores[:, spkcache_len:, :] += cfg.scores_boost_latest
     scores = _boost_topk_scores(scores, strong, 2)  # each speaker gets at least `strong` frames
@@ -101,13 +126,13 @@ def select_spkcache(preds: torch.Tensor, spkcache_len: int, cfg: ModelConfig) ->
 
 
 def compress_spkcache(emb_seq: torch.Tensor, preds: torch.Tensor, sil_emb: torch.Tensor, spkcache_len: int,
-                      cfg: ModelConfig) -> tuple[torch.Tensor, torch.Tensor]:
+                      cfg: ModelConfig, *, refresh: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
     """Keep the `spkcache_len` most informative frames, grouped by speaker, each block ending in silence slots.
 
     emb_seq [B, n, D], preds [B, n, n_spk] (n > spkcache_len) -> ([B, spkcache_len, D], [B, spkcache_len, n_spk]).
     """
     batch, _, n_spk = preds.shape
-    idx, disabled = select_spkcache(preds, spkcache_len, cfg)
+    idx, disabled = select_spkcache(preds, spkcache_len, cfg, refresh=refresh)
     d = emb_seq.shape[2]
     emb = torch.gather(emb_seq, 1, idx.unsqueeze(-1).expand(-1, -1, d))
     sil_emb = sil_emb.to(dtype=emb_seq.dtype, device=emb_seq.device).unsqueeze(0).expand(batch, -1)
@@ -138,7 +163,10 @@ def streaming_update(state: StreamingState, chunk: torch.Tensor, preds: torch.Te
         # the ones they were selected with.
         spkcache_preds = torch.cat([spkcache_preds if compressed else preds[:, :s], pop_preds], dim=1)
         if spkcache.shape[1] > sc.spkcache_len:
-            spkcache, spkcache_preds = compress_spkcache(spkcache, spkcache_preds, sil_emb, sc.spkcache_len, cfg)
+            # Only an already compressed state has a complete old cache prefix.
+            spkcache, spkcache_preds = compress_spkcache(
+                spkcache, spkcache_preds, sil_emb, sc.spkcache_len, cfg, refresh=sc.refresh_cache and compressed
+            )
             compressed = True
     return StreamingState(spkcache, fifo, spkcache_preds, compressed)
 

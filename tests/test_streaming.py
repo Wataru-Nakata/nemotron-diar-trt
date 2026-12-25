@@ -5,7 +5,7 @@ import torch
 
 from nemotron_diar_trt.config import ModelConfig, StreamingConfig
 from nemotron_diar_trt.modeling import SortformerModel, convert_nemo_state_dict
-from nemotron_diar_trt.streaming import chunk_plan, compress_spkcache, stream_features
+from nemotron_diar_trt.streaming import chunk_plan, compress_spkcache, select_spkcache, stream_features
 
 TINY = ModelConfig(n_fft=64, win_length=48, hop_length=16, n_mels=16, d_model=32, n_heads=2, n_layers=2, ff_dim=64,
                    hidden=12, n_spk=4, pos_max_len=600)
@@ -87,6 +87,65 @@ def test_compress_matches_nemo_ops_with_ties():
         ours = compress_spkcache(emb, preds, sil, 264, cfg)
         ref = nemo_compress(emb, preds.clone(), sil, 264, cfg)
         assert torch.equal(ours[0], ref[0]) and torch.equal(ours[1], ref[1])
+
+
+def test_refresh_allows_clear_new_speech_into_a_saturated_cache():
+    cfg = ModelConfig(n_spk=2)
+    length = 10  # two groups with four examples and a silence slot apiece
+    preds = torch.zeros(3, 16, 2)
+    preds[:, :4, 0] = 0.999
+    preds[:, 5:9, 1] = 0.999
+    preds[:, length:, 0] = 0.76  # current speech loses against every historical example
+    preds[1, 5:9, 1] = 0  # only one channel used in this batch element
+    preds[2, length:, 1] = 0.9  # ambiguous overlapping speech
+    original = preds.clone()
+    legacy, silent = select_spkcache(preds, length, cfg)
+    fresh, disabled = select_spkcache(preds, length, cfg, refresh=True)
+    assert not (legacy[0] >= length).any()
+    kept = fresh[0, ~disabled[0]]
+    assert (kept >= length).sum() >= 2
+    assert (kept < 4).sum() >= 2  # keep clear history for the active channel too
+    assert ((5 <= kept) & (kept < 9)).any()  # the returning speaker is still represented
+    assert torch.equal(fresh[1:], legacy[1:])
+    assert torch.equal(disabled[1:], silent[1:])
+    assert torch.equal(preds, original)
+
+
+def test_refresh_starts_only_after_the_first_compression():
+    from nemotron_diar_trt.streaming import StreamingState, streaming_update
+
+    cfg = ModelConfig(n_spk=2)
+    # At first compression all frames are new, even beyond index spkcache_len.
+    def run(refresh):
+        sc = StreamingConfig(fifo_len=0, spkcache_len=10, refresh_cache=refresh)
+        x = torch.arange(16.).view(1, 16, 1)
+        p = torch.zeros(1, 16, 2)
+        p[:, :4, 0] = p[:, 5:9, 1] = 0.999
+        p[:, 10:, 0] = 0.76
+        state = streaming_update(StreamingState.empty(1, 1, "cpu"), x, p, 0, 0, sc, cfg, torch.zeros(1))
+        # The second step has new speech competing with a compressed history.
+        tail = torch.full((1, 6, 1), 42.)
+        after = streaming_update(state, tail, p, 0, 0, sc, cfg, torch.zeros(1))
+        return state, after
+
+    first, old = run(False)
+    other, new = run(True)
+    assert first.compressed and torch.equal(first.spkcache, other.spkcache)
+    assert torch.equal(first.spkcache_preds, other.spkcache_preds)
+    assert old.spkcache.shape == new.spkcache.shape == (1, 10, 1)
+    assert not (old.spkcache == 42).any()
+    assert (new.spkcache == 42).any()
+    assert (new.spkcache_preds[..., 0] == 0.76).any()
+
+
+def test_compatibility_uses_the_original_cache():
+    from nemotron_diar_trt.api import Diarizer
+
+    model = tiny_model()
+    assert Diarizer(model).streaming.refresh_cache
+    assert not Diarizer(model, nemo_compat=True).streaming.refresh_cache
+    sc = StreamingConfig(refresh_cache=False)
+    assert Diarizer(model, sc).streaming == sc
 
 
 def test_state_dict_conversion_is_strict():
