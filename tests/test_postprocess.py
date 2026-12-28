@@ -1,4 +1,5 @@
 import numpy as np
+import torch
 
 from nemotron_diar_trt.postprocess import active_runs, turns_from_probs
 
@@ -17,13 +18,18 @@ def test_hysteresis_keeps_state_at_exact_threshold():
 
 
 def test_exact_and_nemo_times():
-    p = probs_with_runs(2_200_000, [(0, 307, 512), (1, 1638403, 1638500), (0, 2147400, 2147600)])
+    p = probs_with_runs(2_200_000, [(0, 307, 512), (1, 1638403, 1638500), (0, 2147400, 2147600),
+                                       (0, 2160000, 2160100)])
     exact = turns_from_probs(p)
     assert [t.line() for t in exact] == ["3.070 5.120 speaker_0", "21474.000 21476.000 speaker_0",
-                                         "16384.030 16385.000 speaker_1"]
+                                         "21600.000 21601.000 speaker_0", "16384.030 16385.000 speaker_1"]
     nemo = turns_from_probs(p, nemo_compat=True)
-    # float32 times past ~168 s, and the turn ending after 21474.84 s is dropped (int32 overflow in fl2int)
-    assert [t.line() for t in nemo] == ["3.070 5.120 speaker_0", "16384.029 16385.000 speaker_1"]
+    # NeMo's float32 -> int32 conversion overflows at 21474.84 s. A CPU that saturates
+    # to INT_MAX (e.g. aarch64) truncates this crossing turn. INT_MIN drops it.
+    overflow = torch.tensor([2_147_600_000.0], dtype=torch.float32).int().item()
+    assert overflow in (-(2**31), 2**31 - 1)
+    crossing = ["21474.000 21474.836 speaker_0"] if overflow > 0 else []
+    assert [t.line() for t in nemo] == ["3.070 5.120 speaker_0", *crossing, "16384.029 16385.000 speaker_1"]
 
 
 def test_turns_grouped_by_speaker_then_time():

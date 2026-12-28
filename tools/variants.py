@@ -1,7 +1,7 @@
 """Names of the variants tools/bench.py and tools/parity.py run.
 
-trt-<float32|tf32|float16>[+b<N>][+torchhead|+enginehead][+trtattn|+wgmma], torch[+b<N>] (CUDA graphs) or
-torch-eager.
+trt-<float32|tf32|float16>[+b<N>][+torchhead|+enginehead][+trtattn|+wgmma][+refresh], torch[+b<N>] (CUDA
+graphs) or torch-eager. +refresh only matters to tools/parity.py, which otherwise uses NeMo's cache rule.
 """
 
 from nemotron_diar_trt.api import Diarizer

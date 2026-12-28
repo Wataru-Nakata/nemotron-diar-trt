@@ -63,8 +63,9 @@ def main():
     selections = []
     select = streaming.select_spkcache
 
-    def record(preds, spkcache_len, cfg):
-        idx, disabled = select(preds, spkcache_len, cfg)
+    def record(preds, spkcache_len, cfg, *, refresh=False):
+        assert not refresh, "NeMo comparisons must use the original speaker cache"
+        idx, disabled = select(preds, spkcache_len, cfg, refresh=refresh)
         selections.append((idx[0].to(torch.int16).cpu().numpy(), disabled[0].cpu().numpy()))
         return idx, disabled
 
@@ -72,7 +73,9 @@ def main():
         t0 = time.perf_counter()
         if variant.startswith("trt-"):  # TensorRT encoder (engine built on first use), CUDA graphs
             graphs = True
-            diarizer = make(variant, args.model, device=args.device, nemo_compat=True)
+            # NeMo's cache rule, or with +refresh this package's default one (for DER, not agreement)
+            diarizer = make(variant, args.model, device=args.device, nemo_compat="refresh" not in variant.split("+"))
+            assert diarizer.streaming.refresh_cache == ("+refresh" in variant)
         else:
             attention, graphs = variant.split("-")[0], variant.endswith("-graph")
             diarizer = Diarizer.from_pretrained(args.model, backend="torch", device=args.device,

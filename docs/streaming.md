@@ -1,4 +1,4 @@
-# What NeMo runs per chunk (Nemotron-3-Diarization, this package's default settings)
+# How a Nemotron-3-Diarization chunk is processed
 
 Reference: NeMo Speech `cf724ac3` ([NVIDIA-NeMo/Speech](https://github.com/NVIDIA-NeMo/Speech)). Paths below
 are relative to `nemo/collections/asr/`. Settings:
@@ -70,6 +70,13 @@ steps. Each step does the following:
    * `per_spk = 264/8 - 1 = 32`; strong = 24, weak = 48, min_pos = 16.
    * `score = log(max(p,.25)) - log(max(1-p,.25)) + Σ_s log(max(1-p_s,.25)) - log .5`
    * `-inf` where `p <= 0.5`. If a speaker has at least 16 positive scores, its non-positive ones also become `-inf`.
+   * This package defaults to `refresh_cache=True`. After the first compression, check each recording
+     independently. If every channel has some cached prediction above 0.5, add `ln(2)/2` to the positive
+     scores of newly popped frames. For each channel receiving this bonus, also add `ln(2)` to its
+     best positive scores in the old cache, up to half the per-channel speech budget (16 of 32
+     by default). This protects older evidence for returning speakers. Both bonuses affect only
+     the current ranking. Stored predictions stay unchanged. Skip these bonuses for the NeMo
+     reference (`refresh_cache=False`, also set by `nemo_compat=True`).
    * `+0.05` for positions ≥ 264, i.e. the frames that just arrived.
    * Per speaker, top-24 gets `+2 ln 2`, then top-48 gets `+ln 2`.
    * Append one `+inf` silence slot per speaker.
@@ -90,7 +97,8 @@ After the loop, `total_preds[:, :T]` is returned on the CPU as float32 `[1, T, 8
 * `generate_diarization_output_lines` → `merge_float_intervals(decimals 5)`:
   * `fl2int` is `torch.tensor([x*1e5])` (float32) → `.int()`.
   * Times are float32-quantized past ~168 s.
-  * Every turn ending after 21,474.84 s is dropped (int32 overflow).
+  * Int32 overflow drops turns past 21,474.84 s. On a CPU that saturates to INT_MAX, a turn
+    crossing the limit is truncated. On a CPU that returns INT_MIN, the whole turn is lost.
   * Lines are `"{s:.3f} {e:.3f} speaker_k"`, grouped by speaker.
 * `nemotron_diar_trt` reproduces this with `nemo_compat=True`. By default it uses exact times and keeps every turn.
 

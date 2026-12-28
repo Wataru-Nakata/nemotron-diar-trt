@@ -15,14 +15,18 @@ def main(argv=None):
                    help=".nemo file, its directory or Hugging Face repo (default: $NEMOTRON_DIAR_MODEL or the repo)")
     d.add_argument("--backend", default="trt", choices=["trt", "torch"])
     d.add_argument("--dtype", default="float32", choices=["float32", "tf32", "float16", "bfloat16"],
-                   help="TensorRT precision: float32 matches NeMo, tf32 and float16 are faster (see README)")
-    d.add_argument("--nemo-compat", action="store_true", help="reproduce NeMo's turn output exactly")
+                   help="TensorRT precision (tf32 and float16 are faster and can affect speaker assignments)")
+    d.add_argument("--nemo-compat", action="store_true", help="use NeMo's original cache and turn formatting")
+    d.add_argument("--no-refresh-cache", dest="refresh_cache", action="store_false",
+                   help="use the original NeMo cache while keeping exact frame times")
     d.add_argument("--batch-size", type=int, default=1, help="files to run together")
     args = ap.parse_args(argv)
 
     from .api import Diarizer
+    from .config import StreamingConfig
 
     diarizer = Diarizer.from_pretrained(args.model, backend=args.backend, dtype=args.dtype,
+                                        streaming=StreamingConfig(refresh_cache=args.refresh_cache),
                                         nemo_compat=args.nemo_compat, batch_size=args.batch_size)
     for path, result in zip(args.audio, diarizer.diarize_batch(args.audio)):
         for line in result.lines:

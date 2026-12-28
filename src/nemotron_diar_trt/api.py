@@ -7,7 +7,7 @@ import logging
 import os
 from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import torch
@@ -55,6 +55,8 @@ class Diarizer:
             raise ValueError("batches need padded steps")
         self.model = model
         self.streaming = streaming or StreamingConfig()
+        if nemo_compat:
+            self.streaming = replace(self.streaming, refresh_cache=False)
         self.encode = encode  # None: torch
         self.nemo_compat = nemo_compat
         self.batch_size = batch_size
@@ -78,15 +80,16 @@ class Diarizer:
                         pad: bool | None = None, batch_size: int = 1,
                         engine_attention: str | None = None) -> Diarizer:
         """backend "trt" (default: TensorRT encoder in `dtype`, engine built on first use and cached under
-        cache_dir()) or "torch" (fp32; attention "sdpa" or NeMo's "flex"). dtype "float32" (default) gives
-        NeMo's turns; "tf32" (fp32 with TF32 matrix products) and "float16" are faster, with turns that differ
-        from NeMo's in some frames (README "Precision"). batch_size: recordings that diarize_batch runs
+        cache_dir()) or "torch" (fp32 with attention "sdpa" or NeMo's "flex"). The TensorRT encoder defaults to
+        float32; "tf32" (fp32 with TF32 matrix products) and "float16" are faster and can change the selected
+        frames and subsequent turns (README "Precision"). batch_size: recordings that diarize_batch runs
         together. engine_head: the head inside the engine (default for float16 / bfloat16) or in torch fp32
         (default for the others: the head's conv then runs in TF32 as in NeMo). engine_attention: "trt" or
         "wgmma" (attn_plugin; fp16 / TF32 on Hopper; default: where it can be built). graphs=False runs the
-        eager reference loop (every step as NeMo runs it). pad: pad every step to the longest sequence, so the
-        encoder sees one shape (default: on for TensorRT and for batches, off for torch, whose steps then match
-        NeMo's shapes exactly)."""
+        eager loop. pad: pad every step to the longest sequence, so the encoder sees one shape (default: on for
+        TensorRT and for batches, off for torch, whose steps then match NeMo's shapes exactly).
+        StreamingConfig(refresh_cache=False) selects the original speaker cache. nemo_compat=True also selects
+        that cache in addition to matching NeMo's turn formatting."""
         path = resolve_nemo(path_or_repo, revision)
         model = load_model(path, device=device)
         model.encoder.attention = attention
