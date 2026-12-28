@@ -99,6 +99,6 @@ After the loop, `total_preds[:, :T]` is returned on the CPU as float32 `[1, T, 8
 * **Fixed shapes**:
   * Steady-state steps all have exactly the same shapes: input 684, pop 340, compression 604→264.
   * Step 0 has its own shape (380, pop 300, compression 300→264). Only the last one or two steps differ.
-  * CUDA graphs therefore need no padding at batch 1.
+  * With features zero-padded and the padding masked, those last steps are steady steps too (`batch.py`).
 * **Sensitivity**: the compression's discrete choices (`p > 0.5`, `score > 0`, three top-k) turn tiny numerical
   differences into a different cache. Parity is therefore checked per step: which cache frames are selected.
