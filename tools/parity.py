@@ -23,6 +23,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from nemo_ref import default_model, load_items, read_audio, sync  # noqa: E402
+from variants import make  # noqa: E402
 
 from nemotron_diar_trt import streaming  # noqa: E402
 from nemotron_diar_trt.api import Diarizer  # noqa: E402
@@ -49,7 +50,7 @@ def main():
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--variants", nargs="+", default=["flex", "sdpa", "sdpa-graph"],
                     help="attention kernel ('-graph': CUDA-graph runner, else the eager reference loop) or "
-                         "trt-<dtype>[+torchhead][+nopad] (TensorRT encoder, CUDA graphs)")
+                         "a TensorRT variant (tools/variants.py), batched ones through diarize_batch")
     ap.add_argument("--model", default=default_model(), help=".nemo file, its directory or Hugging Face repo")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--no-probs", action="store_true", help="save turn lines only (large sets)")
@@ -70,11 +71,8 @@ def main():
     for variant in args.variants:
         t0 = time.perf_counter()
         if variant.startswith("trt-"):  # TensorRT encoder (engine built on first use), CUDA graphs
-            dtype, *flags = variant[4:].split("+")
             graphs = True
-            diarizer = Diarizer.from_pretrained(args.model, backend="trt", dtype=dtype, device=args.device,
-                                                nemo_compat=True, pad="nopad" not in flags,
-                                                engine_head=False if "torchhead" in flags else None)
+            diarizer = make(variant, args.model, device=args.device, nemo_compat=True)
         else:
             attention, graphs = variant.split("-")[0], variant.endswith("-graph")
             diarizer = Diarizer.from_pretrained(args.model, backend="torch", device=args.device,
@@ -106,12 +104,15 @@ def main():
 
         if not graphs:  # graph replays run no Python: selections are recorded on eager loops only
             streaming.select_spkcache = record
+        batched = None
+        if diarizer.batch_size > 1:
+            batched = diarizer.diarize_batch(read_audio(i) for i in items)
         for item in items:
             audio = read_audio(item)
             selections.clear()
             sync()
             t0 = time.perf_counter()
-            probs = diarizer.probabilities(audio)
+            probs = diarizer.probabilities(audio) if batched is None else next(batched).probs
             sync()
             wall = time.perf_counter() - t0
             lines = [t.line() for t in turns_from_probs(probs, nemo_compat=True)]

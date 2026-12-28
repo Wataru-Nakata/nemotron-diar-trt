@@ -167,3 +167,65 @@ def test_padded_graph_streamer_close_to_eager():
         feats = torch.randn(TINY.n_mels, n, device="cuda")
         ref = stream_features(model, feats[None], torch.tensor([n], device="cuda"), TINY_SC)[0]
         torch.testing.assert_close(streamer(feats), ref, rtol=1e-3, atol=1e-4)
+
+
+@pytest.mark.parametrize("n,start", [(100, 0), (3200, 0), (3201, 1600), (8000, 6400), (12345, 11200)])
+def test_feature_pieces_equal_whole_signal(n, start):
+    from nemotron_diar_trt.features import _piece, _samples, compute_features
+
+    model = tiny_model()
+    with torch.no_grad():
+        model.frontend.window.copy_(torch.hann_window(TINY.win_length))
+        model.frontend.fb.uniform_()
+    audio = torch.randn(n)
+    whole = compute_features(model.frontend, audio, chunk=1 << 30)
+    assert whole.shape[1] == n // TINY.hop_length
+    torch.testing.assert_close(compute_features(model.frontend, audio, chunk=1600), whole, rtol=1e-4, atol=1e-4)
+    a, b = _samples(model.frontend, n, start, 1600)
+    piece = _piece(model.frontend, audio[a:b], n, start, 1600)
+    first = start // TINY.hop_length
+    torch.testing.assert_close(piece, whole[:, first:first + piece.shape[1]], rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("sc", [TINY_SC, StreamingConfig(chunk_len=4, chunk_left_context=3, chunk_right_context=1,
+                                                         fifo_len=6, spkcache_len=12, spkcache_update_period=5)])
+@pytest.mark.parametrize("batch", [1, 3, 4])
+def test_batched_recordings_match_eager_loop(batch, sc):
+    from nemotron_diar_trt.api import Diarizer
+
+    model = tiny_model(5).cuda()
+    with torch.no_grad():
+        model.frontend.window.copy_(torch.hann_window(TINY.win_length))
+        model.frontend.fb.uniform_()
+    n = sc.spkcache_len + sc.fifo_len + sc.chunk_left_context + sc.chunk_len + sc.chunk_right_context
+    diarizer = Diarizer(model, sc, pad_to=n, batch_size=batch)
+    diarizer.feature_chunk = 1600  # several pieces per recording
+    gen = torch.Generator().manual_seed(0)
+    # lengths: whole chunks, short right contexts, less than one chunk, no frame at all
+    audios = [torch.randn(k, generator=gen) for k in (4800, 9000, 100, 5333, 0, 768, 7000, 20000, 6144, 3000)]
+    results = list(diarizer.diarize_batch(iter(audios)))
+    assert len(results) == len(audios)
+    eager = Diarizer(model, sc, graphs=False)
+    for audio, result in zip(audios, results):
+        assert result.probs.shape == (len(audio) // TINY.hop_length, TINY.n_spk)
+        if len(result.probs):
+            assert abs(result.probs - eager.probabilities(audio)).max() < 1e-3
+    again = list(diarizer.diarize_batch(audios))
+    assert diarizer.streamer.graphs
+    assert all((a.probs == b.probs).all() and a.turns == b.turns for a, b in zip(results, again))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("dtype", ["fp16", "fp32"])
+def test_wgmma_attention_matches_reference(dtype):
+    from nemotron_diar_trt import attn_plugin
+
+    if attn_plugin.unavailable():
+        pytest.skip(attn_plugin.unavailable())
+    q, k, v = torch.randn(3, 2, 8, 300, 64, device="cuda").to(torch.float16 if dtype == "fp16" else torch.float32)
+    lengths = torch.tensor([300, 131], dtype=torch.int32, device="cuda")
+    ref = attn_plugin.attn(q, k, v, lengths)
+    for config in attn_plugin.TACTICS[dtype]:
+        out = attn_plugin.run(q, k, v, lengths, config)
+        torch.testing.assert_close(out, ref, rtol=0, atol=5e-3)
