@@ -112,13 +112,13 @@ Everything else differs only by kernel rounding, which the cache compression can
 
 ### Accuracy (DER %, collar 0.25 s / 0 s, overlap scored, pyannote.metrics)
 
-| set | NeMo | TensorRT fp32 | TensorRT fp16 |
-|---|---|---|---|
-| AMI test, Mix-Headset, only_words references (16 meetings) | 24.37 / 25.96 | 24.37 / 25.96 | 24.39 / 25.98 |
-| AMI test meetings concatenated (6 recordings, 2–5 h, 4 or 8 speakers) | 24.39 / 26.04 | 24.39 / 26.04 | 24.34 / 25.99 |
-| CSJ dialogues (40, Japanese) | 8.39 / 12.99 | 8.39 / 12.99 | 8.35 / 12.95 |
-| VoxConverse test (232) | 6.43 / 8.38 | 6.45 / 8.40 | 6.19 / 8.16 |
-| VoxConverse dev (216) | 4.17 / 5.78 | 4.17 / 5.78 | 4.59 / 6.18 |
+| set | NeMo | TensorRT fp32 | TensorRT fp16 | fp16, batch 16 |
+|---|---|---|---|---|
+| AMI test, Mix-Headset, only_words references (16 meetings) | 24.37 / 25.96 | 24.37 / 25.96 | 24.37 / 25.95 | 24.37 / 25.96 |
+| AMI test meetings concatenated (6 recordings, 2–5 h, 4 or 8 speakers) | 24.39 / 26.04 | 24.39 / 26.04 | 24.42 / 26.06 | 24.38 / 26.02 |
+| CSJ dialogues (40, Japanese) | 8.39 / 12.99 | 8.39 / 12.99 | 8.38 / 12.97 | 8.36 / 12.96 |
+| VoxConverse test (232) | 6.43 / 8.38 | 6.45 / 8.40 | 6.42 / 8.38 | 6.44 / 8.39 |
+| VoxConverse dev (216) | 4.17 / 5.78 | 4.17 / 5.78 | 4.15 / 5.75 | 4.32 / 5.92 |
 
 * **AMI concatenations**: the four meetings of each test series (same 4 participants) in one recording, and two
   series per recording (8 speakers). They test long-form behaviour with real labels.
