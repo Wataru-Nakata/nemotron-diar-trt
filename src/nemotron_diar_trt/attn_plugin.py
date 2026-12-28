@@ -20,8 +20,7 @@ IEEE fp32 form, so the plugin serves the "float16" and "tf32" engines only. It i
 holds the kernel's PTX, so running it needs neither Triton nor this registration.
 """
 
-from __future__ import annotations
-
+# no `from __future__ import annotations`: TensorRT reads the plugin functions' annotations as types
 import functools
 import logging
 import math
@@ -50,7 +49,7 @@ HEAD_DIM = 64
 # (BM queries, BN keys per step, warps, queries in registers instead of shared memory). TensorRT times them all
 # and keeps the fastest. At most 48 KB of shared memory: its ahead-of-time launch does not opt into more.
 TACTICS = {
-    "fp16": [(64, 64, 4, True), (64, 64, 4, False), (128, 64, 8, True), (64, 32, 4, True), (128, 32, 8, True)],
+    "fp16": [(64, 64, 4, True), (64, 64, 4, False), (128, 64, 8, True)],
     "fp32": [(64, 64, 4, True), (64, 32, 4, True), (128, 32, 8, True), (128, 64, 8, True)],
 }  # fmt: skip
 MAX_SHARED = 48 * 1024

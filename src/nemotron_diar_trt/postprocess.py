@@ -35,16 +35,21 @@ def active_runs(probs: np.ndarray, onset: float = 0.5, offset: float = 0.5) -> l
         raise NotImplementedError("onset < offset (toggling hysteresis) is not supported")
     probs = np.asarray(probs)
     n_frames, n_spk = probs.shape
-    runs = []
-    for k in range(n_spk):
-        p = probs[:, k]
-        on, off = p > onset, p < offset
-        event = np.where(on | off, np.arange(1, n_frames + 1), 0)
-        last = np.maximum.accumulate(event) if n_frames else event
-        above = np.concatenate([[False], on])[last]
-        diff = np.diff(np.concatenate([[0], above.astype(np.int8), [0]]))
-        runs.append((np.flatnonzero(diff > 0), np.flatnonzero(diff < 0)))
-    return runs
+    on = probs > onset
+    if not (on | (probs < offset)).all():  # some values keep the previous state
+        on = _hold(probs, on, probs < offset)
+    padded = np.zeros((n_spk, n_frames + 2), dtype=bool)
+    padded[:, 1:-1] = on.T
+    edges = [np.flatnonzero(row) for row in padded[:, 1:] != padded[:, :-1]]
+    return [(e[::2], e[1::2]) for e in edges]
+
+
+def _hold(probs: np.ndarray, on: np.ndarray, off: np.ndarray) -> np.ndarray:
+    """on, with the frames that are neither on nor off taking the last state before them (initially off)."""
+    n_frames = probs.shape[0]
+    event = np.where(on | off, np.arange(1, n_frames + 1)[:, None], 0)
+    last = np.maximum.accumulate(event, axis=0)
+    return np.take_along_axis(np.concatenate([np.zeros_like(on[:1]), on]), last, axis=0)
 
 
 def turns_from_probs(probs, frame_seconds: float = 0.01, threshold: float = 0.5,
