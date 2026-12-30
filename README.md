@@ -7,7 +7,9 @@ This package runs the streaming Sortformer speaker diarizer [`nvidia/Nemotron-3-
 * **CUDA graphs**: each steady streaming step is one graph replay.
 
 On public benchmarks, fp32 with the original cache (`nemo_compat=True`) gave NeMo's turns on 479 of 504
-recordings at 3.2× NeMo's speed on the same GPU. fp16 ran at 10× (see Precision below).
+recordings. Against NeMo's own compiled bf16 inference on the same H200, fp16 is 1.7-1.8 times as fast one
+recording at a time and on batches of unequal recordings, but only 1.04-1.15 times on large batches of equal
+length (see "Speed against compiled NeMo").
 
 ```bash
 pip install git+https://github.com/Wataru-Nakata/nemotron-diar-trt     # torch >= 2.10, TensorRT >= 10.16
@@ -61,7 +63,35 @@ formatting together. See the long-recording caveat below.
 **Inputs over 600 s**: features are computed in 600 s pieces with enough context that the result equals the
 whole-signal features. NeMo computes them in one call; for 12 h of audio, its complex STFT alone is ~9 GB.
 
-## Speed and agreement with NeMo
+## Speed against compiled NeMo
+
+NeMo's fast path is `compile_encoder=true` in its
+[evaluation script](https://github.com/NVIDIA-NeMo/Speech/blob/main/examples/speaker_tasks/diarization/neural_diarizer/e2e_diarize_speech.py):
+bf16 and `torch.compile` of the encoder. [NVIDIA-NeMo/Speech#16276](https://github.com/NVIDIA-NeMo/Speech/pull/16276)
+(open, at `54331e37`) adds CUDA graphs. RTFx on one H200, same recordings and streaming settings, warm, one pass
+over the list:
+
+| | NeMo, eager | NeMo, compiled | NeMo, compiled + graphs | this package, fp16 | vs the fastest NeMo |
+|---|---|---|---|---|---|
+| 32 × 900 s, one at a time | 1,304 | 5,423 | 6,588 | 12,161 | 1.8× |
+| 32 × 900 s, batches | 15,340 | 25,115-27,648 | 24,184 | 28,833 | 1.04-1.15× |
+| 50 recordings of 1-16 min, one at a time | – | 5,351 | 6,393 | 11,106 | 1.7× |
+| 50 recordings of 1-16 min, batches | – | 16,152 | 16,176 | 29,071 | 1.8× |
+
+* Batched rows give each system's best measured size: 16 for this package, 32 for NeMo on equal lengths (16 with
+  graphs) and 16 on unequal ones, where NeMo runs with `async_streaming`. Compiled NeMo at batch 32 was run three
+  times, hence the range; the other cells are single runs.
+* On a longer queue, which keeps batches full, this package reaches 30,491 and 35,514 (six passes, batch 16).
+* NeMo's time covers upload, features, the streaming loop and the copy of the probabilities to the host. This
+  package's time also includes the turns.
+* Compiled NeMo's decisions differ from fp32 NeMo's in 0.4-1.4% of the frames.
+* NeMo was `cf724ac3` with torch 2.14, run by `tools/bench_nemo.py`. The PR's tree predates the checkpoint's
+  auxiliary training head, so the script skips those weights, which inference does not use.
+
+## Speed and agreement with NeMo in fp32
+
+These comparisons are about identical output. NeMo here is eager fp32, one recording at a time, which is not its
+fast path: for speed, use the table above.
 
 The comparisons below use the original scoring rule (`refresh_cache=False`) unless they say otherwise.
 All measurements were made on one H200, with NeMo and this package in the same job. NeMo is
