@@ -118,6 +118,10 @@ class MultiHeadAttention(nn.Module):
         cos, sin = cos.to(q.dtype).view(1, 1, t, self.head_dim), sin.to(q.dtype).view(1, 1, t, self.head_dim)
         q = q * cos + rotate_half(q) * sin
         k = k * cos + rotate_half(k) * sin
+        if backend == "wgmma":
+            from .attn_plugin import attn
+
+            return self.out_proj(attn(q, k, v, key_lengths))
         if backend == "flex":
             out = flex_attention(q, k, v, key_lengths)
         elif backend == "math":  # written out for ONNX export (TensorRT fuses it); scale on the query only
@@ -167,14 +171,15 @@ class Encoder(nn.Module):
         cos, sin = rope_tables(cfg)
         self.register_buffer("rope_cos", cos, persistent=False)
         self.register_buffer("rope_sin", sin, persistent=False)
-        self.attention = "sdpa"  # or "flex" (NeMo's kernel, for parity checks) or "math" (for export)
+        # "sdpa", "flex" (NeMo's kernel, for parity checks), or for export "math" or "wgmma" (attn_plugin)
+        self.attention = "sdpa"
 
     def forward(self, x: torch.Tensor, lengths: torch.Tensor | None = None) -> torch.Tensor:
         """x [B, T, D] pre-encoded -> [B, T, D]; lengths masks padded keys (None: all valid)."""
         t = x.shape[1]
         cos, sin = self.rope_cos[:t].to(x.dtype), self.rope_sin[:t].to(x.dtype)
         key_mask = None
-        if lengths is not None and self.attention != "flex":
+        if lengths is not None and self.attention not in ("flex", "wgmma"):  # those take the lengths
             key_mask = torch.arange(t, device=x.device)[None, :] < lengths[:, None]
         x = self.embed_norm(x)
         for layer in self.layers:

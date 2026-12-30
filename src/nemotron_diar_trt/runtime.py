@@ -1,4 +1,5 @@
-"""Fast batch-1 streaming: whole steps (encoder, head, FIFO / cache update, compression) replayed as CUDA graphs.
+"""Batch-1 streaming at exact lengths (the torch backend; batch.py has the padded, batched steps): whole steps
+(encoder, head, FIFO / cache update, compression) replayed as CUDA graphs.
 
 With fixed streaming settings almost every step has the same shapes: with the default settings step 0 sees
 [chunk 380] and every later step [cache 264 | fifo 40 | chunk 380], until the last one or two. A step's

@@ -3,6 +3,8 @@
 NeMo's speed on the same files comes from tools/nemo_ref.py in the same job (its pass B timings).
 Per variant: load seconds (engine build included when the cache is empty), warm-up, then each file once:
 wall seconds with the GPU synchronized, RTFx = audio seconds / wall seconds, peak GPU memory.
+Batched variants (+b<N>) run all files through one diarize_batch call and are timed as a whole; with --copies K
+the list is run K times over, so that the end, where the batch runs empty, weighs less.
 
     python tools/bench.py --lists .cache/lists/ami.jsonl ... --variants trt-float16 torch --out outputs/x/bench.json
 """
@@ -17,17 +19,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from nemo_ref import default_model, load_items, read_audio, sync  # noqa: E402
-
-from nemotron_diar_trt.api import Diarizer  # noqa: E402
-
-
-def make(variant, model):
-    """trt-<dtype>[+torchhead][+nopad], torch (CUDA graphs) or torch-eager."""
-    if variant.startswith("trt-"):
-        dtype, *flags = variant[4:].split("+")
-        return Diarizer.from_pretrained(model, backend="trt", dtype=dtype, pad="nopad" not in flags,
-                                        engine_head=False if "torchhead" in flags else None)
-    return Diarizer.from_pretrained(model, backend="torch", graphs=variant != "torch-eager")
+from variants import make  # noqa: E402
 
 
 def main():
@@ -36,6 +28,7 @@ def main():
     ap.add_argument("--variants", nargs="+", default=["trt-float16", "torch"])
     ap.add_argument("--model", default=default_model(), help=".nemo file, its directory or Hugging Face repo")
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--copies", type=int, default=1, help="batched variants: times the list is repeated")
     ap.add_argument("--profile-item", default=None, help="id to run under torch.profiler per variant")
     args = ap.parse_args()
     args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -47,10 +40,19 @@ def main():
         t0 = time.perf_counter()
         diarizer = make(variant, args.model)
         load = time.perf_counter() - t0
-        for _ in range(2):  # warm-up: graphs are captured on a step signature's second occurrence
-            diarizer.diarize(audios[0][: 120 * 16000])
+        size = diarizer.batch_size
+        for _ in range(3):  # warm-up: graphs are captured on a step signature's second occurrence
+            for n in {1 << i for i in range(size.bit_length())} | {size}:
+                list(diarizer.diarize_batch([audios[0][: 120 * 16000]] * n))
         files, total_s, total_wall, first = {}, 0.0, 0.0, []
-        for item, audio in zip(items, audios):
+        if size > 1:
+            sync()
+            t0 = time.perf_counter()
+            n_turns = sum(len(r.turns) for r in diarizer.diarize_batch(a for _ in range(args.copies) for a in audios))
+            total_wall = time.perf_counter() - t0
+            total_s = args.copies * sum(len(a) for a in audios) / 16000
+            files["all"] = {"seconds": total_s, "wall": total_wall, "rtfx": total_s / total_wall, "turns": n_turns}
+        for item, audio in zip(items, audios) if size == 1 else ():
             sync()
             t0 = time.perf_counter()
             result = diarizer.diarize(audio)
@@ -69,15 +71,18 @@ def main():
         if streamer is not None:  # where a step's time goes: graph replays, captures, eager steps
             streamer.time_steps, streamer.step_times = True, []
             repeat = 0.0  # second pass (graphs replayed) against the first: must be identical
-            for audio, probs in zip(audios, first):
-                repeat = max(repeat, float(abs(diarizer.diarize(audio).probs - probs).max()))
+            first = first or [r.probs for r in diarizer.diarize_batch(audios)]
+            streamer.step_times.clear()
+            for result, probs in zip(diarizer.diarize_batch(audios), first):
+                repeat = max(repeat, float(abs(result.probs - probs).max()))
             streamer.time_steps = False
             report["variants"][variant]["repeat_max_abs"] = repeat
             report["variants"][variant]["graphs"] = len(streamer.graphs)
             kinds = {}
-            for kind, sec in streamer.step_times:
-                k = kinds.setdefault(kind, {"steps": 0, "seconds": 0.0})
+            for kind, *rows, sec in streamer.step_times:
+                k = kinds.setdefault(kind, {"steps": 0, "rows": 0, "seconds": 0.0})
                 k["steps"] += 1
+                k["rows"] += rows[0] if rows else 1
                 k["seconds"] += sec
             for k in kinds.values():
                 k["ms_per_step"] = 1000 * k["seconds"] / k["steps"]

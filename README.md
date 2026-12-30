@@ -23,6 +23,7 @@ r.turns                            # [Turn(start, end, speaker)], grouped by spe
 r.lines                            # NeMo's diarize() strings: "start end speaker_k"
 
 Diarizer.from_pretrained(..., dtype="float16")      # ~3x faster again; turns differ from NeMo's in a few % of frames
+Diarizer.from_pretrained(..., dtype="tf32")         # fp32 with TF32 matrix products: between the two in speed
 Diarizer.from_pretrained(..., backend="torch")      # no TensorRT: fp32 PyTorch (+ CUDA graphs)
 Diarizer.from_pretrained(..., streaming=StreamingConfig(refresh_cache=False))  # original cache
 Diarizer.from_pretrained(..., nemo_compat=True)     # original cache and NeMo's timestamp handling
@@ -30,6 +31,15 @@ Diarizer.from_pretrained(..., nemo_compat=True)     # original cache and NeMo's 
 
 ```bash
 nemotron-diar-trt diarize a.wav b.wav             # or: python -m nemotron_diar_trt.cli diarize --model x.nemo a.wav
+```
+
+**Many recordings**: `diarize_batch` runs up to `batch_size` recordings together and yields their results in
+order. Its input may be a generator; files are read ahead on threads.
+
+```python
+d = Diarizer.from_pretrained("nvidia/Nemotron-3-Diarization", batch_size=4)
+for path, r in zip(paths, d.diarize_batch(paths)):
+    ...
 ```
 
 **Streaming settings**: the defaults are chunk 340, right context 40, FIFO 40, speaker cache 264 and update
@@ -50,7 +60,7 @@ whole-signal features. NeMo computes them in one call; for 12 h of audio, its co
 
 ## Speed and agreement with NeMo
 
-The comparisons below use the original scoring rule (`refresh_cache=False`).
+The comparisons below use the original scoring rule (`refresh_cache=False`) unless they say otherwise.
 All measurements were made on one H200, with NeMo and this package in the same job. NeMo is
 `SortformerEncLabelModel.diarize()` from [NeMo Speech](https://github.com/NVIDIA-NeMo/Speech) `cf724ac3` (fp32),
 with the same streaming settings and the same 600 s feature pieces.
@@ -71,6 +81,35 @@ with the same streaming settings and the same 600 s feature pieces.
 | TensorRT fp16 | 10,174 | 10.3× | 0.9 s / 99 s with build | 29 / 504 | 0.4–2.6% |
 | PyTorch fp32 (`backend="torch"`) | 2,702 | 2.7× | 0.2 s | 474 / 504 | ≤ 0.38% |
 
+The fp16 row was measured with TensorRT's own attention; the next section has the current fp16 engine.
+
+### Batches, TF32 and the wgmma attention kernel
+
+Measured on one H200 on the 50 VoxConverse recordings of the table above (4.8 h; four passes over the list for
+the batched rows), so these numbers compare with each other, not with that table. Agreement is over all 504
+recordings and, for frames, also the six AMI concatenations.
+
+| | RTFx | identical turns | frames whose decision differs from NeMo's |
+|---|---|---|---|
+| fp32, one at a time (default) | 3,117 | 479 / 504 | 0.10% |
+| **fp32, batch 4** | **4,377** | **479 / 504** | **0.10%** |
+| tf32, one at a time | 8,611 | 88 / 504 | 2.5% |
+| tf32, batch 16 | 16,766 | 78 / 504 | 2.9% |
+| fp16, one at a time | 11,383 | 28 / 504 | 2.2% |
+| fp16, batch 16 | 30,512 | 24 / 504 | 2.9% |
+
+* **Cache refresh** (the default) costs no measurable speed: with it, fp32 runs at 3,074 (batch 4: 4,434) and fp16
+  at 11,291 (batch 16: 31,415).
+* **fp32**: batch 4 is the useful size. Batch 16 is no faster (IEEE fp32 products do not run on the tensor
+  cores), and its kernels round differently: 482 / 504 recordings are identical, but 3.0% of the frames of the
+  2-5 h concatenations change (0.03% at batch 1 and 4).
+* **tf32** agrees with NeMo no better than fp16 does, and is slower.
+* **Attention**: on Hopper GPUs the fp16 and tf32 engines use a kernel of this package
+  (`attn_plugin.py`, warpgroup MMAs, compiled into the engine) in place of TensorRT's: 7.7 instead of 16.6 µs
+  per layer in the fp16 engine, 10,222 → 11,264 RTFx one at a time (tf32: 6,496 → 8,257). The hardware has no
+  IEEE fp32 form of these instructions, so the fp32 engine cannot use it. Building needs PyTorch's Triton with
+  Gluon (tested: Triton 3.8, torch 2.14); without it TensorRT's attention is used, and a warning says so.
+
 **Where the speed comes from**: a step covers 27.2 s of audio.
 * NeMo spends ~27 ms on it, ~26 ms of that in the encoder (fp32 FlexAttention and GEMMs).
 * Averaged over the benchmark, including per-recording work, the fp32 engine takes ~8.6 ms per step and fp16
@@ -89,13 +128,23 @@ Everything else differs only by kernel rounding, which the cache compression can
 
 ### Accuracy (DER %, collar 0.25 s / 0 s, overlap scored, pyannote.metrics)
 
-| set | NeMo | TensorRT fp32 | TensorRT fp16 |
+| set | NeMo | TensorRT fp32 | TensorRT fp16 | fp16, batch 16 |
+|---|---|---|---|---|
+| AMI test, Mix-Headset, only_words references (16 meetings) | 24.37 / 25.96 | 24.37 / 25.96 | 24.37 / 25.95 | 24.37 / 25.96 |
+| AMI test meetings concatenated (6 recordings, 2–5 h, 4 or 8 speakers) | 24.39 / 26.04 | 24.39 / 26.04 | 24.42 / 26.06 | 24.38 / 26.02 |
+| CSJ dialogues (40, Japanese) | 8.39 / 12.99 | 8.39 / 12.99 | 8.38 / 12.97 | 8.36 / 12.96 |
+| VoxConverse test (232) | 6.43 / 8.38 | 6.45 / 8.40 | 6.42 / 8.38 | 6.44 / 8.39 |
+| VoxConverse dev (216) | 4.17 / 5.78 | 4.17 / 5.78 | 4.15 / 5.75 | 4.32 / 5.92 |
+
+With the default cache refresh, on the same sets:
+
+| set | TensorRT fp32, alone and batch 4 | TensorRT fp16 | fp16, batch 16 |
 |---|---|---|---|
-| AMI test, Mix-Headset, only_words references (16 meetings) | 24.37 / 25.96 | 24.37 / 25.96 | 24.39 / 25.98 |
-| AMI test meetings concatenated (6 recordings, 2–5 h, 4 or 8 speakers) | 24.39 / 26.04 | 24.39 / 26.04 | 24.34 / 25.99 |
-| CSJ dialogues (40, Japanese) | 8.39 / 12.99 | 8.39 / 12.99 | 8.35 / 12.95 |
-| VoxConverse test (232) | 6.43 / 8.38 | 6.45 / 8.40 | 6.19 / 8.16 |
-| VoxConverse dev (216) | 4.17 / 5.78 | 4.17 / 5.78 | 4.59 / 6.18 |
+| AMI test | 24.37 / 25.96 | 24.37 / 25.95 | 24.37 / 25.96 |
+| AMI test meetings concatenated | 24.33 / 25.97 | 24.36 / 26.00 | 24.37 / 26.00 |
+| CSJ dialogues | 8.39 / 12.99 | 8.38 / 12.97 | 8.36 / 12.96 |
+| VoxConverse test | 5.77 / 7.75 | 5.84 / 7.80 | 6.04 / 8.00 |
+| VoxConverse dev | 4.00 / 5.61 | 3.78 / 5.39 | 3.96 / 5.57 |
 
 * **AMI concatenations**: the four meetings of each test series (same 4 participants) in one recording, and two
   series per recording (8 speakers). They test long-form behaviour with real labels.
@@ -108,7 +157,7 @@ Everything else differs only by kernel rounding, which the cache compression can
 * A rounding difference near such a boundary changes which frames are kept.
 * From then on, the run continues from a different cache.
 
-**fp32 (default)**: rounding differences are ~1e-5, so this rarely happens.
+**fp32 (default)**, with the original cache: rounding differences are ~1e-5, so this rarely happens.
 * All 16 AMI meetings and 39 of 40 CSJ dialogues give NeMo's turns exactly.
 * On the 2–5 h AMI concatenations, 0.03% of frames change.
 * It can still happen on hard input. On all 16 AMI test meetings in one 9 h recording (16 speakers, twice the
@@ -116,10 +165,10 @@ Everything else differs only by kernel rounding, which the cache compression can
   frames differ from there on. The PyTorch path flips at the same step.
 
 **fp16**: rounding differences are ~1e-2.
-* 0.3% of frames change on AMI and CSJ, 2–3% on VoxConverse, and 0.6% on the AMI concatenations (DER vs NeMo
-  0.84%).
-* Against the human labels it is as accurate on average (−0.24 / +0.42 pt on VoxConverse test / dev, ±0.05
-  elsewhere), but it is not NeMo's output.
+* With the original cache, 0.3% of frames change on AMI and CSJ, 2–3% on VoxConverse, and 3.5% on the AMI
+  concatenations (batch 16: 6.7%). DER vs NeMo on the concatenations is 1.2% (batch 16: 1.3%).
+* Against the human labels it is as accurate (within 0.03 pt of NeMo on every set; within 0.15 pt in batches of
+  16), but it is not NeMo's output.
 
 **The head's conv**: the encoder runs in TensorRT. With fp32, the head runs in PyTorch, because NeMo's
 subpixel conv runs in TF32 (cuDNN's default) and a full-fp32 conv in the engine would differ by 3e-4.
@@ -153,8 +202,8 @@ The main differences from NeMo's loop are listed below.
 * **Cache refresh** favors both new, clear speech and the strongest past examples of the active
   channels once all channels are represented. Disabling refresh restores the original ranking.
 * **Fixed shapes**: all steps but the first have the same shapes. The first and steady steps are captured as
-  CUDA graphs. A recording's last one or two steps run eagerly, padded to the same shape with a key mask, so
-  TensorRT never re-plans.
+  CUDA graphs. A recording's last one or two steps are the steady step with zero-padded features and a key mask,
+  so steps of different recordings, at any position, run in one batch (`batch.py`).
 * **Precision split**: only the encoder (and for fp16 the head) is in TensorRT. Pre-encode, the cache update and
   the compression stay fp32 PyTorch.
 * **No growing buffers**: outputs go into one preallocated buffer instead of NeMo's growing `torch.cat`.
@@ -176,7 +225,9 @@ Layout:
 * `src/nemotron_diar_trt/`
   * `modeling.py`: frontend, encoder, head
   * `streaming.py`: loop, cache update, compression
-  * `runtime.py`: CUDA graphs
+  * `batch.py`: padded steps of several recordings as CUDA graphs (TensorRT)
+  * `runtime.py`: CUDA graphs at exact lengths (torch backend)
+  * `attn_plugin.py`: the wgmma attention kernel
   * `trt.py`: export, build, run
   * `postprocess.py`: turns
 * `tools/`: evaluation against NeMo. The NeMo reference runs in its own environment (`tools/nemo_env`, NeMo

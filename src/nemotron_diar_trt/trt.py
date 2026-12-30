@@ -30,7 +30,7 @@ from .modeling import SortformerModel
 
 log = logging.getLogger("nemotron_diar_trt")
 
-EXPORT_VERSION = 3  # bump whenever the exported graph changes
+EXPORT_VERSION = 4  # bump whenever the exported graph changes
 DTYPES = {"float16": torch.float16, "bfloat16": torch.bfloat16, "float32": torch.float32}
 
 
@@ -38,12 +38,18 @@ DTYPES = {"float16": torch.float16, "bfloat16": torch.bfloat16, "float32": torch
 class BuildOptions:
     dtype: str = "float32"
     head: bool = False  # head in the engine (else the engine returns the encoder output and torch runs the head)
-    max_batch: int = 1
+    batches: str = "1"  # batch sizes, comma-separated: one optimization profile each
     max_len: int = 684  # longest [cache | fifo | chunk] in encoder frames (max_seq_len of the settings)
-    opt_len: int = 684
+    static: bool = True  # every call has max_len frames (padded steps); False: any length up to it
     tf32: bool = False  # float32 engines: allow TF32 matmuls
+    attention: str = "trt"  # or "wgmma": attn_plugin's kernel (fp16 and TF32 engines on Hopper)
     opt_level: int = 3
     workspace_gb: float = 8.0
+
+
+    @property
+    def batch_sizes(self) -> list[int]:
+        return [int(b) for b in self.batches.split(",")]
 
 
 def max_seq_len(sc: StreamingConfig) -> int:
@@ -63,21 +69,27 @@ class _EncoderGraph(nn.Module):
 def export_onnx(model: SortformerModel, path: Path, opts: BuildOptions) -> Path:
     dtype = DTYPES[opts.dtype]
     model = copy.deepcopy(model)
-    model.encoder.attention = "math"
+    wgmma = opts.attention == "wgmma"
+    model.encoder.attention = "wgmma" if wgmma else "math"
     model.encoder.to(dtype)
     model.head.to(dtype)
     graph = _EncoderGraph(model.encoder, model.head if opts.head else None, dtype).eval()
     dev = model.frontend.window.device
-    batch = torch.export.Dim("batch", min=1, max=max(2, opts.max_batch))
+    batch = torch.export.Dim("batch", min=1, max=max(2, *opts.batch_sizes))
     length = torch.export.Dim("length", min=1, max=opts.max_len)
     t = min(300, opts.max_len - 1)  # sizes > 1 and below the maximum, so the exporter keeps them dynamic
     seq = torch.randn(2, t, model.cfg.d_model, device=dev)
     lengths = torch.tensor([t, t - 7], dtype=torch.int32, device=dev)
     path.parent.mkdir(parents=True, exist_ok=True)
+    table = None
+    if wgmma:
+        from .attn_plugin import onnx_translations
+
+        table = onnx_translations()
     with torch.no_grad(), contextlib.redirect_stdout(io.StringIO()):
         torch.onnx.export(graph, (seq, lengths), path, input_names=["seq", "lengths"], output_names=["out"],
                           dynamic_shapes={"seq": {0: batch, 1: length}, "lengths": {0: batch}}, dynamo=True,
-                          verbose=False, external_data=True)
+                          verbose=False, external_data=True, custom_translation_table=table)
     return path
 
 
@@ -107,9 +119,13 @@ def _make_logger(trt):
     return Logger()
 
 
-def build_engine(onnx_path: Path, engine_path: Path, opts: BuildOptions, d_model: int) -> float:
+def build_engine(onnx_path: Path, engine_path: Path, opts: BuildOptions, d_model: int, n_heads: int) -> float:
     import tensorrt as trt
 
+    if opts.attention == "wgmma":
+        from .attn_plugin import register
+
+        register(n_heads)
     logger = trt_logger(trt)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -123,10 +139,12 @@ def build_engine(onnx_path: Path, engine_path: Path, opts: BuildOptions, d_model
     config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     if not opts.tf32:
         config.clear_flag(trt.BuilderFlag.TF32)
-    profile = builder.create_optimization_profile()
-    profile.set_shape("seq", (1, 1, d_model), (1, opts.opt_len, d_model), (opts.max_batch, opts.max_len, d_model))
-    profile.set_shape("lengths", (1,), (1,), (opts.max_batch,))
-    config.add_optimization_profile(profile)
+    for b in opts.batch_sizes:
+        profile = builder.create_optimization_profile()
+        full = (b, opts.max_len, d_model)
+        profile.set_shape("seq", full if opts.static else (b, 1, d_model), full, full)
+        profile.set_shape("lengths", (b,), (b,), (b,))
+        config.add_optimization_profile(profile)
     t0 = time.time()
     serialized = builder.build_serialized_network(network, config)
     if serialized is None:
@@ -157,7 +175,8 @@ def ensure_engine(model: SortformerModel, model_tag: str, opts: BuildOptions, ro
     t0 = time.time()
     onnx_path = export_onnx(model, engine_dir / "onnx" / "encoder.onnx", opts)
     export_seconds = time.time() - t0
-    build_seconds = build_engine(onnx_path, engine_dir / "encoder.engine", opts, model.cfg.d_model)
+    build_seconds = build_engine(onnx_path, engine_dir / "encoder.engine", opts, model.cfg.d_model,
+                                 model.cfg.n_heads)
     shutil.rmtree(engine_dir / "onnx")
     meta.write_text(json.dumps({"options": asdict(opts), "export_seconds": export_seconds,
                                 "build_seconds": build_seconds, "torch": torch.__version__}, indent=1))
@@ -170,7 +189,8 @@ class TrtEncoder:
     All contexts share one scratch buffer: they run on the same stream, one at a time. `head`: the torch head,
     for engines built with head=False."""
 
-    def __init__(self, engine_path: Path, upsample: int, n_spk: int, head: nn.Module | None = None):
+    def __init__(self, engine_path: Path, upsample: int, n_spk: int, head: nn.Module | None = None,
+                 batch_sizes: tuple[int, ...] = (1,)):
         import tensorrt as trt
 
         global _RUNTIME
@@ -182,16 +202,20 @@ class TrtEncoder:
             raise RuntimeError(f"failed to deserialize {engine_path}; rebuild it")
         self.upsample, self.n_spk, self.head = upsample, n_spk, head
         self.scratch = torch.empty(max(self.engine.device_memory_size_v2, 1), dtype=torch.uint8, device="cuda")
+        self.batch_sizes = tuple(batch_sizes)  # the engine's optimization profiles
         self.contexts: dict[object, object] = {}
         self.graph_mode = None
 
     def _context(self, shape: tuple):
         # graph_mode is set (to a key of the graph) by runtime._Graph around its warm-up and capture: the
         # graph's own context, which also gets the one enqueue TensorRT needs after a shape change before capture
-        key = "eager" if self.graph_mode is None else self.graph_mode
+        key = (shape[0], "eager" if self.graph_mode is None else self.graph_mode)
         ctx = self.contexts.get(key)
         if ctx is None:
             ctx = self.engine.create_execution_context(self.trt.ExecutionContextAllocationStrategy.USER_MANAGED)
+            stream = torch.cuda.current_stream()
+            if not ctx.set_optimization_profile_async(self.batch_sizes.index(shape[0]), stream.cuda_stream):
+                raise RuntimeError(f"no optimization profile for batch size {shape[0]}")
             ctx.set_device_memory(self.scratch.data_ptr(), self.scratch.numel())
             self.contexts[key] = ctx
         if tuple(ctx.get_tensor_shape("seq")) != shape:
