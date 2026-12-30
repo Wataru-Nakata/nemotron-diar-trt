@@ -35,12 +35,17 @@ def active_runs(probs: np.ndarray, onset: float = 0.5, offset: float = 0.5) -> l
         raise NotImplementedError("onset < offset (toggling hysteresis) is not supported")
     probs = np.asarray(probs)
     n_frames, n_spk = probs.shape
-    on = probs > onset
-    if not (on | (probs < offset)).all():  # some values keep the previous state
-        on = _hold(probs, on, probs < offset)
-    padded = np.zeros((n_spk, n_frames + 2), dtype=bool)
-    padded[:, 1:-1] = on.T
-    edges = [np.flatnonzero(row) for row in padded[:, 1:] != padded[:, :-1]]
+    padded = np.zeros((n_frames + 2, n_spk), dtype=bool)  # off before the first frame and after the last
+    on = np.greater(probs, onset, out=padded[1:-1])
+    held = np.flatnonzero(~(on | (probs < offset)))  # these keep the previous state
+    if len(held) <= n_frames // 100:  # few, as when only p == threshold does (fp16 probabilities hit it)
+        flat = padded.reshape(-1)
+        for i in held.tolist():  # in time order; flat[i] is the frame before flat[i + n_spk]
+            flat[i + n_spk] = flat[i]
+    else:
+        on[:] = _hold(probs, on, probs < offset)
+    frame, speaker = np.divmod(np.flatnonzero(padded[1:] != padded[:-1]), n_spk)
+    edges = [frame[speaker == k] for k in range(n_spk)]
     return [(e[::2], e[1::2]) for e in edges]
 
 

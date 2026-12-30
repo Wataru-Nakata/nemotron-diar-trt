@@ -276,6 +276,35 @@ def test_batched_recordings_match_eager_loop(batch, sc):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_graphs_are_captured_while_another_thread_allocates():
+    import threading
+
+    from nemotron_diar_trt.api import Diarizer
+
+    n = TINY_SC.spkcache_len + TINY_SC.fifo_len + TINY_SC.chunk_left_context + TINY_SC.chunk_len \
+        + TINY_SC.chunk_right_context
+    diarizer = Diarizer(tiny_model(5).cuda(), TINY_SC, pad_to=n, batch_size=4)
+    stop, held = threading.Event(), []
+
+    def allocate():  # as Uploader does, but all the time; kept, so that every one is a new allocation
+        while not stop.is_set():
+            held.append(torch.empty(1 << 14, pin_memory=True))
+            if len(held) > 4000:
+                held.clear()
+
+    thread = threading.Thread(target=allocate)
+    thread.start()
+    try:
+        audios = [torch.randn(k) for k in (4800, 9000, 5333, 7000, 20000, 6144, 3000)]
+        for _ in range(3):
+            assert len(list(diarizer.diarize_batch(audios))) == len(audios)
+    finally:
+        stop.set()
+        thread.join()
+    assert diarizer.streamer.graphs
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 @pytest.mark.parametrize("dtype", ["fp16", "fp32"])
 def test_wgmma_attention_matches_reference(dtype):
     from nemotron_diar_trt import attn_plugin

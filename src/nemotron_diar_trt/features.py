@@ -65,9 +65,20 @@ class Uploader:
         self.free = collections.deque((None, None) for _ in range(buffers))  # (pinned buffer, its last copy)
 
     def submit(self, audio: torch.Tensor):
-        return self.pool.submit(self._copy, audio)
+        """Call the returned function for (the audio on the GPU, the event of its copy)."""
+        # Through a list and not as the future's result, which the thread still refers to for a moment after it
+        # is set: if the thread dropped the last reference, it would free the tensor, and with that record an
+        # event on the streams that used it, in the middle of a CUDA graph capture on such a stream.
+        box = []
+        copy = self.pool.submit(self._copy, audio, box)
 
-    def _copy(self, audio: torch.Tensor):
+        def result():
+            copy.result()
+            return box.pop()
+
+        return result
+
+    def _copy(self, audio: torch.Tensor, box: list):
         n = audio.shape[0]
         pinned, done = self.free.popleft()
         try:
@@ -79,7 +90,7 @@ class Uploader:
             with torch.cuda.stream(self.stream):
                 x = pinned[:n].to(self.device, non_blocking=True)
                 done = self.stream.record_event()
-            return x, done
+            box.append((x, done))
         finally:
             self.free.append((pinned, done))
 
@@ -111,7 +122,7 @@ class FeatureReader:
             self._upload(k)
             x = self.uploads.pop(k)
             if not isinstance(x, torch.Tensor):
-                x, done = x.result()
+                x, done = x()
                 stream = torch.cuda.current_stream()
                 stream.wait_event(done)
                 x.record_stream(stream)

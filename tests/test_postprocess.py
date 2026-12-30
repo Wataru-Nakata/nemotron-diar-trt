@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 import torch
 
 from nemotron_diar_trt.postprocess import active_runs, turns_from_probs
@@ -38,3 +39,22 @@ def test_turns_grouped_by_speaker_then_time():
     assert lines == ["0.300 0.400 speaker_0", "5.000 6.000 speaker_0", "0.100 0.200 speaker_1",
                      "7.000 8.000 speaker_1"]
     assert lines == [t.line() for t in turns_from_probs(p)]
+
+
+@pytest.mark.parametrize("onset,offset", [(0.5, 0.5), (0.6, 0.4)])
+def test_values_between_the_thresholds_keep_the_state(onset, offset):
+    rng = np.random.default_rng(0)
+    for case in range(200):
+        p = rng.choice([0, 0.3, 0.5, 0.7, 1], (int(rng.integers(0, 60)), 3)).astype(np.float32)
+        if case % 2:  # long runs with a few such values: the other code path
+            p = np.repeat(np.where(p == 0.5, 1, p), 40, axis=0).astype(np.float32)
+            p[rng.random(p.shape) < 0.0005] = 0.5
+        for k, (starts, ends) in enumerate(active_runs(p, onset, offset)):
+            state, expected = False, []
+            for v in p[:, k]:
+                state = bool(v > onset or (state and not v < offset))
+                expected.append(state)
+            got = np.zeros(len(p), dtype=bool)
+            for a, b in zip(starts, ends):
+                got[a:b] = True
+            assert got.tolist() == expected

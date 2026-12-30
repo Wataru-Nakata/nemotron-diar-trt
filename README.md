@@ -7,9 +7,9 @@ This package runs the streaming Sortformer speaker diarizer [`nvidia/Nemotron-3-
 * **CUDA graphs**: each steady streaming step is one graph replay.
 
 On public benchmarks, fp32 with the original cache (`nemo_compat=True`) gave NeMo's turns on 479 of 504
-recordings. Against NeMo's own compiled bf16 inference on the same H200, fp16 is 1.7-1.8 times as fast one
-recording at a time and on batches of unequal recordings, but only 1.04-1.15 times on large batches of equal
-length (see "Speed against compiled NeMo").
+recordings. Against NeMo's own compiled bf16 inference on the same H200, fp16 is 1.9-2.0 times as fast one
+recording at a time and on batches of unequal recordings, and 1.26 times on large batches of equal length (see
+"Speed against compiled NeMo").
 
 ```bash
 pip install git+https://github.com/Wataru-Nakata/nemotron-diar-trt     # torch >= 2.10, TensorRT >= 10.16
@@ -71,19 +71,20 @@ bf16 and `torch.compile` of the encoder. [NVIDIA-NeMo/Speech#16276](https://gith
 (open, at `54331e37`) adds CUDA graphs. RTFx on one H200, same recordings and streaming settings, warm, one pass
 over the list:
 
-| | NeMo, eager | NeMo, compiled | NeMo, compiled + graphs | this package, fp16 | vs the fastest NeMo |
-|---|---|---|---|---|---|
-| 32 × 900 s, one at a time | 1,304 | 5,423 | 6,588 | 12,161 | 1.8× |
-| 32 × 900 s, batches | 15,340 | 25,115-27,648 | 24,184 | 28,833 | 1.04-1.15× |
-| 50 recordings of 1-16 min, one at a time | – | 5,351 | 6,393 | 11,106 | 1.7× |
-| 50 recordings of 1-16 min, batches | – | 16,152 | 16,176 | 29,071 | 1.8× |
+| | NeMo, compiled | NeMo, compiled + graphs | this package, fp16 | vs the fastest NeMo |
+|---|---|---|---|---|
+| 32 × 900 s, one at a time | 5,727 | 6,588 | 13,282 | 2.0× |
+| 32 × 900 s, batches | 31,859 | 27,376 | 40,076 | 1.26× |
+| 50 recordings of 1-16 min, one at a time | 5,701 | 6,393 | 12,304 | 1.9× |
+| 50 recordings of 1-16 min, batches | 19,685 | 18,062 | 36,656 | 1.9× |
 
-* Batched rows give each system's best measured size: 16 for this package, 32 for NeMo on equal lengths (16 with
-  graphs) and 16 on unequal ones, where NeMo runs with `async_streaming`. Compiled NeMo at batch 32 was run three
-  times, hence the range; the other cells are single runs.
-* On a longer queue, which keeps batches full, this package reaches 30,491 and 35,514 (six passes, batch 16).
+* Batched rows give each system's best measured size: 16 for this package, 32 for compiled NeMo on equal lengths
+  and 16 otherwise. On unequal lengths NeMo runs with `async_streaming`.
+* NeMo's cells are its better result with audio in pinned or in pageable memory. Its script uses pageable memory,
+  which gives 25,015-27,648 and 16,152 in the compiled batch rows.
 * NeMo's time covers upload, features, the streaming loop and the copy of the probabilities to the host. This
-  package's time also includes the turns.
+  package's time also includes the turns (2% of it).
+* Without compilation, NeMo in bf16 reaches 1,304 one at a time and 15,340 at batch 32 on the 900 s recordings.
 * Compiled NeMo's decisions differ from fp32 NeMo's in 0.4-1.4% of the frames.
 * NeMo was `cf724ac3` with torch 2.14, run by `tools/bench_nemo.py`. The PR's tree predates the checkpoint's
   auxiliary training head, so the script skips those weights, which inference does not use.
@@ -133,7 +134,7 @@ recordings and, for frames, also the six AMI concatenations.
 
 * These rows are from before two later speedups, and with the original cache. The current code with the default
   cache refresh, which costs no measurable speed: fp32 3,074 (batch 4: 4,537), fp16 11,664, **fp16 at batch 16
-  37,694** (16 passes over the list; 33,223 before the two):
+  37,694** (16 passes over the list; 33,223 before the two; 39,246 since the turns are made faster):
   * Full batches: twice as many recordings as the batch size are under way, so steps stay full while recordings
     end and others start (91% → 99% of the rows in use).
   * The fp16 engine evaluates GELU as a polynomial in fp16 instead of through erf, which takes 8% off a step.

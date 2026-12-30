@@ -21,6 +21,7 @@ Rows do not see each other; batch sizes differ in kernels and so in rounding.
 from __future__ import annotations
 
 import collections
+import gc
 import math
 import threading
 import time
@@ -105,13 +106,21 @@ class _Step:
         # which torch.cuda.graph asks for, must not count: run it on the spare slot.
         index = self.index.clone()
         self.index[0].fill_(o.slots)
+        # No garbage collection meanwhile: destroying the graphs of a dropped Diarizer invalidates the capture.
+        collecting = gc.isenabled()
+        gc.disable()
         try:
             self.run()
             torch.cuda.current_stream().synchronize()
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=o.pool, stream=torch.cuda.current_stream()):
+            # thread_local: the default mode lets an allocation on another thread (the upload of the next
+            # audio) invalidate the capture.
+            with torch.cuda.graph(graph, pool=o.pool, stream=torch.cuda.current_stream(),
+                                  capture_error_mode="thread_local"):
                 self.run()
         finally:
+            if collecting:
+                gc.enable()
             if graph_mode:
                 encode.graph_mode = None
         o.pool = o.pool or graph.pool()  # shared: every graph writes its results to buffers outside the pool

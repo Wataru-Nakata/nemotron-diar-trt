@@ -36,6 +36,8 @@ def main():
     ap.add_argument("--pr-script", type=Path)
     ap.add_argument("--warmup", type=int, default=2, help="passes over the list before the timed ones")
     ap.add_argument("--passes", type=int, default=3)
+    ap.add_argument("--pin", action="store_true", help="upload from pinned memory, which the script does not")
+    ap.add_argument("--trace", type=Path, help="write a torch.profiler trace of one more pass")
     ap.add_argument("--save", type=Path, help="write the decisions (p > 0.5) per recording to this .npz")
     ap.add_argument("--model", default=default_model())
     args = ap.parse_args()
@@ -92,7 +94,7 @@ def main():
         padded = torch.zeros(len(rows), len(audios[rows[0]]))
         for r, i in enumerate(rows):
             padded[r, : len(audios[i])] = torch.from_numpy(np.asarray(audios[i], np.float32))
-        batches.append((rows, padded, torch.tensor([len(audios[i]) for i in rows])))
+        batches.append((rows, padded.pin_memory() if args.pin else padded, torch.tensor([len(audios[i]) for i in rows])))
 
     def run():
         out = {}
@@ -115,12 +117,19 @@ def main():
         out = run()
         sync()
         walls.append(time.perf_counter() - t0)
+    if args.trace:
+        from torch.profiler import ProfilerActivity, profile
+
+        with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+            run()
+            sync()
+        prof.export_chrome_trace(str(args.trace))
     if args.save:
         np.savez_compressed(args.save, **{items[i]["id"]: np.packbits((p.float().numpy() > 0.5)[: len(audios[i]) // 160])
                                           for i, p in out.items()})
     seconds = sum(len(a) for a in audios) / 16000
     print(json.dumps({"mode": args.mode + (f"/{args.graph_backend}" if args.mode == "graphs" else ""),
-                      "precision": args.precision, "batch": args.batch, "async": args.async_streaming,
+                      "precision": args.precision, "batch": args.batch, "async": args.async_streaming, "pinned": args.pin,
                       "list": Path(args.lists[0]).stem, "hours": round(seconds / 3600, 2),
                       "rtfx": round(seconds / sorted(walls)[len(walls) // 2]), "walls": [round(w, 3) for w in walls],
                       "warmup_seconds": round(warmup, 1), "peak_gib": round(torch.cuda.max_memory_allocated() / 2**30, 1),
