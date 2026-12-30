@@ -6,10 +6,12 @@ Steps at the end of a recording, with a shorter chunk or right context, are the 
 features and a shorter valid length: the encoder masks the padding, and the last step's state update, whose
 result is never read, does no harm. So steps of different recordings, at different positions, run together:
 
-* Each active recording owns a slot, a row of the state banks (one bank per kind). A graph gathers its rows
-  from its kind's bank, runs the step and scatters the new state into the next kind's bank.
-* Each round runs one kind, on as many rows as wait for it, padded with a spare slot to the next batch size
-  the encoder has (powers of two).
+* Twice as many recordings as the batch size are under way, so that there are rows for full steps while some
+  recordings end and others start. Each owns a slot, a row of the state banks (one bank per kind). A graph
+  gathers its rows from its kind's bank, runs the step and scatters the new state into the next kind's bank.
+* Each round runs one kind, on up to a batch of the rows that wait for it: a full step if there is one, else
+  first steps, else what is left, padded with a spare slot to the next batch size the encoder has (powers of
+  two).
 * Outputs go to the host through a ring of pinned buffers; a thread splits them by recording and makes the
   turns, while the main thread queues the next steps.
 
@@ -102,7 +104,7 @@ class _Step:
         # The bank rows this step writes can be rows it reads (the steady kind follows itself), so the warm-up,
         # which torch.cuda.graph asks for, must not count: run it on the spare slot.
         index = self.index.clone()
-        self.index[0].fill_(o.batch)
+        self.index[0].fill_(o.slots)
         try:
             self.run()
             torch.cuda.current_stream().synchronize()
@@ -128,14 +130,16 @@ class _Step:
 
 
 class BatchStreamer:
-    """Runs recordings through padded steps, up to `batch` at a time (sizes: powers of two up to it).
+    """Runs recordings through padded steps, up to `batch` rows at a time (sizes: powers of two up to it), with
+    `slots` recordings under way (default: twice the batch).
 
     time_steps: record (kind of launch, rows, seconds) per step in `step_times` (synchronizes; for profiling).
     """
 
     def __init__(self, model: SortformerModel, sc: StreamingConfig, encode: Encode | None = None, pad_to: int = 0,
-                 batch: int = 1, graphs: bool = True, host_buffers: int = 6):
+                 batch: int = 1, graphs: bool = True, host_buffers: int = 6, slots: int | None = None):
         self.model, self.sc, self.batch = model, sc, batch
+        self.slots = slots or (2 * batch if batch > 1 else 1)  # recordings under way
         self.encode = encode or torch_encode(model)
         longest = sc.spkcache_len + sc.fifo_len + sc.chunk_left_context + sc.chunk_len + sc.chunk_right_context
         self.pad_to = pad_to or longest
@@ -161,7 +165,7 @@ class BatchStreamer:
     def bank(self, kind: Kind) -> _Bank:
         if kind not in self.banks:
             cfg = self.model.cfg
-            self.banks[kind] = _Bank(kind, self.batch + 1, cfg.d_model, cfg.n_spk, self.device)
+            self.banks[kind] = _Bank(kind, self.slots + 1, cfg.d_model, cfg.n_spk, self.device)
         return self.banks[kind]
 
     def next_kind(self, kind: Kind) -> Kind:
@@ -183,7 +187,7 @@ class BatchStreamer:
         recording has been read from `readers` and all its steps are queued. finish runs on a thread."""
         cfg = self.model.cfg
         source = iter(readers)
-        free = list(range(self.batch))[::-1]
+        free = list(range(self.slots))[::-1]
         active: list[_Recording] = []
         order: collections.deque[_Recording | Future] = collections.deque()
         more = True
@@ -217,12 +221,10 @@ class BatchStreamer:
         waiting: dict[Kind, list[_Recording]] = {}
         for rec in active:
             waiting.setdefault(rec.kind, []).append(rec)
-        # The kind most rows wait for; but first steps (new recordings) go as soon as they are a quarter batch.
         kind = max(waiting, key=lambda k: len(waiting[k]))
-        first = waiting.get(Kind(), [])
-        if len(first) * 4 >= self.batch:
+        if len(waiting[kind]) < self.batch and Kind() in waiting:  # no full step: new recordings make one
             kind = Kind()
-        rows = waiting[kind]
+        rows = waiting[kind][:self.batch]
         size = next(s for s in self.sizes if s >= len(rows))
         step = self.steps.get((kind, size))
         if step is None:
@@ -233,7 +235,7 @@ class BatchStreamer:
         factor = self.model.cfg.subsampling
         self.host_free.acquire()
         host, index = self.host.popleft()
-        index[0].fill_(self.batch)
+        index[0].fill_(self.slots)
         index[1].fill_(1)
         spans = []
         for r, rec in enumerate(rows):

@@ -30,7 +30,7 @@ from .modeling import SortformerModel
 
 log = logging.getLogger("nemotron_diar_trt")
 
-EXPORT_VERSION = 4  # bump whenever the exported graph changes
+EXPORT_VERSION = 5  # bump whenever the exported graph changes
 DTYPES = {"float16": torch.float16, "bfloat16": torch.bfloat16, "float32": torch.float32}
 
 
@@ -43,6 +43,7 @@ class BuildOptions:
     static: bool = True  # every call has max_len frames (padded steps); False: any length up to it
     tf32: bool = False  # float32 engines: allow TF32 matmuls
     attention: str = "trt"  # or "wgmma": attn_plugin's kernel (fp16 and TF32 engines on Hopper)
+    fast_gelu: bool = False  # modeling.fast_gelu in the feed-forward layers (fp16)
     opt_level: int = 3
     workspace_gb: float = 8.0
 
@@ -71,6 +72,8 @@ def export_onnx(model: SortformerModel, path: Path, opts: BuildOptions) -> Path:
     model = copy.deepcopy(model)
     wgmma = opts.attention == "wgmma"
     model.encoder.attention = "wgmma" if wgmma else "math"
+    for layer in model.encoder.layers:
+        layer.ffn.fast_gelu = opts.fast_gelu
     model.encoder.to(dtype)
     model.head.to(dtype)
     graph = _EncoderGraph(model.encoder, model.head if opts.head else None, dtype).eval()

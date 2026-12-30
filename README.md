@@ -33,8 +33,9 @@ Diarizer.from_pretrained(..., nemo_compat=True)     # original cache and NeMo's 
 nemotron-diar-trt diarize a.wav b.wav             # or: python -m nemotron_diar_trt.cli diarize --model x.nemo a.wav
 ```
 
-**Many recordings**: `diarize_batch` runs up to `batch_size` recordings together and yields their results in
-order. Its input may be a generator; files are read ahead on threads.
+**Many recordings**: `diarize_batch` runs up to `batch_size` recordings together, with as many again under way
+to keep the batches full, and yields their results in order. Its input may be a generator; files are read ahead
+on threads.
 
 ```python
 d = Diarizer.from_pretrained("nvidia/Nemotron-3-Diarization", batch_size=4)
@@ -44,6 +45,8 @@ for path, r in zip(paths, d.diarize_batch(paths)):
 
 **Streaming settings**: the defaults are chunk 340, right context 40, FIFO 40, speaker cache 264 and update
 period 300 (encoder frames of 80 ms), with threshold 0.5. Pass a `StreamingConfig` to change them.
+Longer chunks are faster but less accurate: chunk 680 runs 1.2 times as fast (fp16, batch 16), and DER rises from
+5.8% to 7.5% on VoxConverse test and from 24.4% to 26.0% on the 2-5 h AMI concatenations.
 
 **Speaker continuity.** By default, once the compressed cache represents all eight channels, clear
 single-speaker frames leaving the FIFO get an additional half bit of weight in the selection score.
@@ -98,8 +101,14 @@ recordings and, for frames, also the six AMI concatenations.
 | fp16, one at a time | 11,383 | 28 / 504 | 2.2% |
 | fp16, batch 16 | 30,512 | 24 / 504 | 2.9% |
 
-* **Cache refresh** (the default) costs no measurable speed: with it, fp32 runs at 3,074 (batch 4: 4,434) and fp16
-  at 11,291 (batch 16: 31,415).
+* These rows are from before two later speedups, and with the original cache. The current code with the default
+  cache refresh, which costs no measurable speed: fp32 3,074 (batch 4: 4,537), fp16 11,664, **fp16 at batch 16
+  37,694** (16 passes over the list; 33,223 before the two):
+  * Full batches: twice as many recordings as the batch size are under way, so steps stay full while recordings
+    end and others start (91% → 99% of the rows in use).
+  * The fp16 engine evaluates GELU as a polynomial in fp16 instead of through erf, which takes 8% off a step.
+    Against torch fp32, the engine's mean error stays at 2.4e-5 (2.2e-5 before).
+* **fp16**: batch 16 is the useful size. Batches of 32 and 64 are no faster.
 * **fp32**: batch 4 is the useful size. Batch 16 is no faster (IEEE fp32 products do not run on the tensor
   cores), and its kernels round differently: 482 / 504 recordings are identical, but 3.0% of the frames of the
   2-5 h concatenations change (0.03% at batch 1 and 4).
@@ -136,15 +145,16 @@ Everything else differs only by kernel rounding, which the cache compression can
 | VoxConverse test (232) | 6.43 / 8.38 | 6.45 / 8.40 | 6.42 / 8.38 | 6.44 / 8.39 |
 | VoxConverse dev (216) | 4.17 / 5.78 | 4.17 / 5.78 | 4.15 / 5.75 | 4.32 / 5.92 |
 
-With the default cache refresh, on the same sets:
+That table is from before the fp16 engine's GELU polynomial. With the current engines and the default cache
+refresh, on the same sets:
 
 | set | TensorRT fp32, alone and batch 4 | TensorRT fp16 | fp16, batch 16 |
 |---|---|---|---|
-| AMI test | 24.37 / 25.96 | 24.37 / 25.95 | 24.37 / 25.96 |
-| AMI test meetings concatenated | 24.33 / 25.97 | 24.36 / 26.00 | 24.37 / 26.00 |
-| CSJ dialogues | 8.39 / 12.99 | 8.38 / 12.97 | 8.36 / 12.96 |
-| VoxConverse test | 5.77 / 7.75 | 5.84 / 7.80 | 6.04 / 8.00 |
-| VoxConverse dev | 4.00 / 5.61 | 3.78 / 5.39 | 3.96 / 5.57 |
+| AMI test | 24.37 / 25.96 | 24.36 / 25.94 | 24.37 / 25.96 |
+| AMI test meetings concatenated | 24.33 / 25.97 | 24.37 / 26.01 | 24.36 / 26.00 |
+| CSJ dialogues | 8.39 / 12.99 | 8.40 / 13.00 | 8.37 / 12.97 |
+| VoxConverse test | 5.77 / 7.75 | 6.03 / 8.00 | 5.77 / 7.75 |
+| VoxConverse dev | 4.00 / 5.61 | 3.95 / 5.56 | 3.81 / 5.43 |
 
 * **AMI concatenations**: the four meetings of each test series (same 4 participants) in one recording, and two
   series per recording (8 speakers). They test long-form behaviour with real labels.
@@ -204,6 +214,7 @@ The main differences from NeMo's loop are listed below.
 * **Fixed shapes**: all steps but the first have the same shapes. The first and steady steps are captured as
   CUDA graphs. A recording's last one or two steps are the steady step with zero-padded features and a key mask,
   so steps of different recordings, at any position, run in one batch (`batch.py`).
+* **GELU**: the fp16 engine uses a polynomial (`modeling.fast_gelu`), the others the exact function.
 * **Precision split**: only the encoder (and for fp16 the head) is in TensorRT. Pre-encode, the cache update and
   the compression stay fp32 PyTorch.
 * **No growing buffers**: outputs go into one preallocated buffer instead of NeMo's growing `torch.cat`.

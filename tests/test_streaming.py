@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from nemotron_diar_trt.config import ModelConfig, StreamingConfig
-from nemotron_diar_trt.modeling import SortformerModel, convert_nemo_state_dict
+from nemotron_diar_trt.modeling import SortformerModel, convert_nemo_state_dict, fast_gelu
 from nemotron_diar_trt.streaming import chunk_plan, compress_spkcache, select_spkcache, stream_features
 
 TINY = ModelConfig(n_fft=64, win_length=48, hop_length=16, n_mels=16, d_model=32, n_heads=2, n_layers=2, ff_dim=64,
@@ -288,3 +288,12 @@ def test_wgmma_attention_matches_reference(dtype):
     for config in attn_plugin.TACTICS[dtype]:
         out = attn_plugin.run(q, k, v, lengths, config)
         torch.testing.assert_close(out, ref, rtol=0, atol=5e-3)
+
+
+def test_fast_gelu_is_close_in_half_precision():
+    x = torch.arange(-(2**15), 2**15, dtype=torch.int16).view(torch.float16)
+    x = x[x.isfinite()]
+    error = (fast_gelu(x).double() - torch.nn.functional.gelu(x.double())).abs()
+    assert error[x.abs() < 6].max() < 2.5e-3
+    assert torch.equal(fast_gelu(x[x >= 4]), x[x >= 4])
+    assert fast_gelu(x[x <= -4]).count_nonzero() == 0
