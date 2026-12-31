@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from nemotron_diar_trt.config import ModelConfig, StreamingConfig
-from nemotron_diar_trt.modeling import SortformerModel, convert_nemo_state_dict
+from nemotron_diar_trt.modeling import SortformerModel, convert_nemo_state_dict, fast_gelu
 from nemotron_diar_trt.streaming import chunk_plan, compress_spkcache, select_spkcache, stream_features
 
 TINY = ModelConfig(n_fft=64, win_length=48, hop_length=16, n_mels=16, d_model=32, n_heads=2, n_layers=2, ff_dim=64,
@@ -276,6 +276,35 @@ def test_batched_recordings_match_eager_loop(batch, sc):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_graphs_are_captured_while_another_thread_allocates():
+    import threading
+
+    from nemotron_diar_trt.api import Diarizer
+
+    n = TINY_SC.spkcache_len + TINY_SC.fifo_len + TINY_SC.chunk_left_context + TINY_SC.chunk_len \
+        + TINY_SC.chunk_right_context
+    diarizer = Diarizer(tiny_model(5).cuda(), TINY_SC, pad_to=n, batch_size=4)
+    stop, held = threading.Event(), []
+
+    def allocate():  # as Uploader does, but all the time; kept, so that every one is a new allocation
+        while not stop.is_set():
+            held.append(torch.empty(1 << 14, pin_memory=True))
+            if len(held) > 4000:
+                held.clear()
+
+    thread = threading.Thread(target=allocate)
+    thread.start()
+    try:
+        audios = [torch.randn(k) for k in (4800, 9000, 5333, 7000, 20000, 6144, 3000)]
+        for _ in range(3):
+            assert len(list(diarizer.diarize_batch(audios))) == len(audios)
+    finally:
+        stop.set()
+        thread.join()
+    assert diarizer.streamer.graphs
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 @pytest.mark.parametrize("dtype", ["fp16", "fp32"])
 def test_wgmma_attention_matches_reference(dtype):
     from nemotron_diar_trt import attn_plugin
@@ -288,3 +317,12 @@ def test_wgmma_attention_matches_reference(dtype):
     for config in attn_plugin.TACTICS[dtype]:
         out = attn_plugin.run(q, k, v, lengths, config)
         torch.testing.assert_close(out, ref, rtol=0, atol=5e-3)
+
+
+def test_fast_gelu_is_close_in_half_precision():
+    x = torch.arange(-(2**15), 2**15, dtype=torch.int16).view(torch.float16)
+    x = x[x.isfinite()]
+    error = (fast_gelu(x).double() - torch.nn.functional.gelu(x.double())).abs()
+    assert error[x.abs() < 6].max() < 2.5e-3
+    assert torch.equal(fast_gelu(x[x >= 4]), x[x >= 4])
+    assert fast_gelu(x[x <= -4]).count_nonzero() == 0

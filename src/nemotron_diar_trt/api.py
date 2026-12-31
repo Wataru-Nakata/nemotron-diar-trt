@@ -116,7 +116,7 @@ class Diarizer:
             sizes = batch_sizes(batch_size)
             opts = BuildOptions(dtype="float32" if dtype == "tf32" else dtype, tf32=dtype == "tf32", head=engine_head,
                                 max_len=n, batches=",".join(map(str, sizes)), static=pad and graphs,
-                                attention=engine_attention)
+                                attention=engine_attention, fast_gelu=dtype == "float16")
             engine = ensure_engine(model, f"{path.stem}-{path.stat().st_size}", opts, cache_dir(), rebuild)
             encode = TrtEncoder(engine, model.cfg.upsample, model.cfg.n_spk, None if engine_head else model.head,
                                 sizes)
@@ -179,7 +179,8 @@ class Diarizer:
 
     def diarize_batch(self, audios: Iterable) -> Iterator[Result]:
         """Results of many recordings (paths, arrays or tensors, as in diarize), in their order, up to
-        `batch_size` running together. `audios` is read as slots free up, so it may be a generator."""
+        `batch_size` running together; as many again are under way, so that batches stay full. `audios` is read
+        as recordings end, so it may be a generator."""
         if not isinstance(self.streamer, BatchStreamer):
             yield from map(self.diarize, audios)
             return

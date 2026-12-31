@@ -136,13 +136,32 @@ class MultiHeadAttention(nn.Module):
         return self.out_proj(out)
 
 
+# gelu(x) = relu(x) - g(|x|), g(a) = a * Phi(-a) ~ u (1 - u) q(u) with u = min(a / 4, 1): least-maximum fit of q,
+# error 2.0e-4. The correction is bounded, so large inputs stay exact in half precision.
+_GELU_FIT = (2.002551, -4.261984, -6.925405, 28.67037, -29.90447, 10.44461)
+
+
+def fast_gelu(x: torch.Tensor) -> torch.Tensor:
+    """GELU in the input's own precision without erf, for fp16 engines, where the rounding of the result is
+    larger than the error (at most about 2e-3 in all)."""
+    u = torch.clamp(x.abs() * 0.25, max=1.0)
+    q = _GELU_FIT[-1]
+    for c in _GELU_FIT[-2::-1]:
+        q = q * u + c
+    return torch.relu(x) - u * (1.0 - u) * q
+
+
 class FeedForward(nn.Module):
+    fast_gelu = False  # set on the copy of the model that is exported to an fp16 engine
+
     def __init__(self, cfg: ModelConfig):
         super().__init__()
         self.net = nn.Sequential(nn.Linear(cfg.d_model, cfg.ff_dim), nn.GELU(), nn.Dropout(0.0),
                                  nn.Linear(cfg.ff_dim, cfg.d_model))
 
     def forward(self, x):
+        if self.fast_gelu:
+            return self.net[3](fast_gelu(self.net[0](x)))
         return self.net(x)
 
 
